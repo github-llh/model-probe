@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import sqlite3
 import threading
@@ -11,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from app.enums import AlertSeverity, GatewayKind, ProbeStatus, ProtocolType
-from app.probe.attribution import default_builtin_rules
+from app.probe.attribution import default_builtin_rules, evaluate_upstream_attribution
 from app.schemas import (
     BenchmarkHistorySummary,
     BenchmarkRunResult,
@@ -19,14 +20,20 @@ from app.schemas import (
     ChannelPublic,
     ChannelStatusOverview,
     ChannelUpdate,
+    CustomBenchmarkCase,
+    CustomBenchmarkCaseCreate,
     DriftAlertItem,
+    FailureWindowItem,
     HistorySummaryItem,
+    LeaderboardEntry,
     LegendEntry,
     MonitorGroupCreate,
     MonitorGroupDashboard,
     MonitorGroupPublic,
     MonitorGroupUpdate,
     ProbeResult,
+    PromptAuditHistorySummary,
+    PromptAuditReport,
     ProtocolMonitorCard,
     ProtocolTimelineRow,
     SwitchChangelogItem,
@@ -65,8 +72,35 @@ def _format_duration_cn(since_iso: str | None) -> str:
         return "持续观测中"
 
 
+def _same_ip_subnet(ip_a: str | None, ip_b: str | None) -> bool:
+    """判断两个 IP 是否属于同一 CDN/边缘网段（IPv4 同 /24 或 IPv6 同 /32）。"""
+    if not ip_a or not ip_b:
+        return False
+    try:
+        a = ipaddress.ip_address(ip_a)
+        b = ipaddress.ip_address(ip_b)
+        if a.version != b.version:
+            return False
+        if a.version == 4:
+            return ipaddress.ip_network(f"{ip_a}/24", strict=False) == ipaddress.ip_network(
+                f"{ip_b}/24", strict=False
+            )
+        return ipaddress.ip_network(f"{ip_a}/32", strict=False) == ipaddress.ip_network(
+            f"{ip_b}/32", strict=False
+        )
+    except ValueError:
+        return False
+
+
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+_OBSOLETE_PROVIDER_LABELS = {"中转重写层 (od-* 脱敏)"}
+
+
+def _sanitize_providers(providers: list[str]) -> list[str]:
+    return [p for p in providers if p and p not in _OBSOLETE_PROVIDER_LABELS]
 
 
 @dataclass
@@ -274,17 +308,58 @@ class ProbeDatabase:
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_bench_created ON benchmark_runs(created_at DESC);
+
+                CREATE TABLE IF NOT EXISTS custom_benchmark_cases (
+                    id TEXT PRIMARY KEY,
+                    pack_id TEXT NOT NULL DEFAULT 'custom',
+                    pack_name TEXT NOT NULL DEFAULT '自定义题库',
+                    category TEXT NOT NULL DEFAULT 'domain_custom',
+                    category_label TEXT NOT NULL DEFAULT '特定领域题库',
+                    title TEXT NOT NULL,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    source_tag TEXT NOT NULL DEFAULT 'user',
+                    case_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS prompt_audits (
+                    id TEXT PRIMARY KEY,
+                    created_at TEXT NOT NULL,
+                    protocol TEXT NOT NULL,
+                    base_url TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    verdict TEXT NOT NULL,
+                    normalcy_level TEXT NOT NULL,
+                    transparency_score INTEGER NOT NULL,
+                    payload_json TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_prompt_audits_created ON prompt_audits(created_at DESC);
                 """
             )
-            # 若规则表为空，自动初始化内置通用上游归属规则
-            cnt_row = conn.execute("SELECT COUNT(*) AS cnt FROM upstream_rules").fetchone()
-            if cnt_row and int(cnt_row["cnt"]) == 0:
-                now = _utc_now()
-                for rule in default_builtin_rules():
+            # 幂等补齐 switch_events 扩展列（ID 形态 Diff 与人工备注）
+            sw_cols = {r["name"] for r in conn.execute("PRAGMA table_info(switch_events)").fetchall()}
+            if "from_id_shape" not in sw_cols:
+                conn.execute("ALTER TABLE switch_events ADD COLUMN from_id_shape TEXT")
+            if "to_id_shape" not in sw_cols:
+                conn.execute("ALTER TABLE switch_events ADD COLUMN to_id_shape TEXT")
+            if "user_note" not in sw_cols:
+                conn.execute("ALTER TABLE switch_events ADD COLUMN user_note TEXT NOT NULL DEFAULT ''")
+
+            # 清理已废弃的特定中转改写伪上游内置规则（避免把网关改写层伪装成算力上游）
+            conn.execute("DELETE FROM upstream_rules WHERE id = 'builtin-gateway-rewritten-od' AND is_builtin = 1")
+            # 幂等同步内置归属规则：首次初始化写入，已有旧内置规则则补齐新增穿透特征且保留用户启停状态
+            now = _utc_now()
+            existing_rows = {
+                r["id"]: (bool(r["enabled"]), bool(r["is_builtin"]), r["rule_json"])
+                for r in conn.execute("SELECT id, enabled, is_builtin, rule_json FROM upstream_rules").fetchall()
+            }
+            for rule in default_builtin_rules():
+                if rule.id not in existing_rows:
                     conn.execute(
                         """
                         INSERT INTO upstream_rules (id, name, color, priority, enabled, is_builtin, rule_json, updated_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        VALUES (?, ?, ?, ?, ?, 1, ?, ?)
                         """,
                         (
                             rule.id,
@@ -292,11 +367,51 @@ class ProbeDatabase:
                             rule.color,
                             rule.priority,
                             1 if rule.enabled else 0,
-                            1 if rule.is_builtin else 0,
                             rule.model_dump_json(),
                             now,
                         ),
                     )
+                else:
+                    was_enabled, is_builtin, old_json = existing_rows[rule.id]
+                    if is_builtin:
+                        old_obj = UpstreamRule.model_validate_json(old_json)
+                        # 若旧规则缺少新穿透字段（signature_patterns / item_id_patterns / usage_field_names），自动补全
+                        needs_upgrade = (
+                            (not old_obj.signature_patterns and bool(rule.signature_patterns))
+                            or (not old_obj.item_id_patterns and bool(rule.item_id_patterns))
+                            or (not old_obj.usage_field_names and bool(rule.usage_field_names))
+                        )
+                        if needs_upgrade:
+                            upgraded = rule.model_copy(update={"enabled": was_enabled})
+                            conn.execute(
+                                """
+                                UPDATE upstream_rules
+                                SET name = ?, color = ?, priority = ?, rule_json = ?, updated_at = ?
+                                WHERE id = ?
+                                """,
+                                (
+                                    upgraded.name,
+                                    upgraded.color,
+                                    upgraded.priority,
+                                    upgraded.model_dump_json(),
+                                    now,
+                                    rule.id,
+                                ),
+                            )
+
+            # 找出历史上仍残留已废弃伪上游 builtin-gateway-rewritten-od 的监控组，初始化完成后自动按现行规则重算
+            stale_group_rows = conn.execute(
+                """
+                SELECT DISTINCT group_id FROM monitor_observations WHERE provider_id = 'builtin-gateway-rewritten-od'
+                UNION
+                SELECT DISTINCT group_id FROM switch_events
+                WHERE from_provider_id = 'builtin-gateway-rewritten-od' OR to_provider_id = 'builtin-gateway-rewritten-od'
+                """
+            ).fetchall()
+            stale_groups = [r["group_id"] for r in stale_group_rows]
+
+        for gid in stale_groups:
+            self.recompute_monitor_group(gid)
 
     # ======================== 渠道 CRUD ========================
 
@@ -509,7 +624,15 @@ class ProbeDatabase:
 
                 prev_ip = prev_row["resolved_ip"]
                 cur_ip = result.network.resolved_ip
-                if prev_ip and cur_ip and prev_ip != cur_ip:
+                is_cdn_edge = "cf-ray" in {k.lower() for k in result.fingerprint.key_headers.keys()}
+                # Cloudflare 等 CDN Anycast 边缘节点例行轮换同网段 IP 不产生噪音告警
+                if (
+                    prev_ip
+                    and cur_ip
+                    and prev_ip != cur_ip
+                    and not is_cdn_edge
+                    and not _same_ip_subnet(prev_ip, cur_ip)
+                ):
                     alerts_to_insert.append(
                         (
                             AlertSeverity.INFO,
@@ -701,6 +824,11 @@ class ProbeDatabase:
         with self._lock, self._connect() as conn:
             cur = conn.execute("UPDATE drift_alerts SET acknowledged = 1 WHERE id = ?", (alert_id,))
             return cur.rowcount > 0
+
+    def acknowledge_all_alerts(self) -> int:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("UPDATE drift_alerts SET acknowledged = 1 WHERE acknowledged = 0")
+            return cur.rowcount
 
     def get_status_overview(self, points_limit: int = 30) -> list[ChannelStatusOverview]:
         """汇总每个已配置渠道的近 N 次可用率条、平均延迟与未确认告警数。"""
@@ -999,8 +1127,8 @@ class ProbeDatabase:
                             id, created_at, group_id, protocol,
                             from_provider_id, from_provider_name, from_provider_color,
                             to_provider_id, to_provider_name, to_provider_color,
-                            reason, probe_id
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            from_id_shape, to_id_shape, reason, user_note, probe_id
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?)
                         """,
                         (
                             ev_id,
@@ -1013,6 +1141,8 @@ class ProbeDatabase:
                             prov_id,
                             prov_name,
                             prov_color,
+                            prev_attr["response_id_shape"],
+                            fp.response_id_shape,
                             reason_text,
                             result.id,
                         ),
@@ -1028,7 +1158,10 @@ class ProbeDatabase:
                         to_provider_id=prov_id,
                         to_provider_name=prov_name,
                         to_provider_color=prov_color,
+                        from_id_shape=prev_attr["response_id_shape"],
+                        to_id_shape=fp.response_id_shape,
                         reason=reason_text,
+                        user_note="",
                         probe_id=result.id,
                     )
                     # 同时写入全局突变告警，确保顶部通知同步提示
@@ -1143,12 +1276,16 @@ class ProbeDatabase:
                     to_provider_id=r["to_provider_id"],
                     to_provider_name=r["to_provider_name"],
                     to_provider_color=r["to_provider_color"],
+                    from_id_shape=r["from_id_shape"],
+                    to_id_shape=r["to_id_shape"],
                     reason=r["reason"],
+                    user_note=r["user_note"] or "",
                     probe_id=r["probe_id"],
                 )
                 for r in switch_rows
             ]
             switch_count_24h = sum(1 for c in changelog if c.created_at >= window_start_iso)
+            failure_windows: list[FailureWindowItem] = []
 
             for proto in group.protocols:
                 p_label, p_hint = PROTOCOL_UI_META.get(proto, (proto.value, ""))
@@ -1308,19 +1445,315 @@ class ProbeDatabase:
                     ProtocolTimelineRow(protocol=proto, protocol_label=p_label, slots=slots)
                 )
 
+                # 合并连续探测失败时间槽，生成失败区间汇总
+                run_start_slot: TimelineSlot | None = None
+                run_end_slot: TimelineSlot | None = None
+                run_slot_count = 0
+                run_fail_total = 0
+                for sl in slots:
+                    if sl.fail_count > 0:
+                        if run_start_slot is None:
+                            run_start_slot = sl
+                        run_end_slot = sl
+                        run_slot_count += 1
+                        run_fail_total += sl.fail_count
+                    elif run_start_slot is not None and run_end_slot is not None:
+                        failure_windows.append(
+                            FailureWindowItem(
+                                protocol=proto,
+                                protocol_label=p_label,
+                                start_at=run_start_slot.start_at,
+                                end_at=run_end_slot.end_at,
+                                duration_minutes=run_slot_count * slot_minutes,
+                                fail_count=run_fail_total,
+                            )
+                        )
+                        run_start_slot = None
+                        run_end_slot = None
+                        run_slot_count = 0
+                        run_fail_total = 0
+                if run_start_slot is not None and run_end_slot is not None:
+                    failure_windows.append(
+                        FailureWindowItem(
+                            protocol=proto,
+                            protocol_label=p_label,
+                            start_at=run_start_slot.start_at,
+                            end_at=run_end_slot.end_at,
+                            duration_minutes=run_slot_count * slot_minutes,
+                            fail_count=run_fail_total,
+                        )
+                    )
+
+        failure_windows.sort(key=lambda w: w.end_at, reverse=True)
+
         return MonitorGroupDashboard(
             group=group,
+            window_hours=hours,
             total_probes_24h=total_probes_24h,
             failed_probes_24h=failed_probes_24h,
             switch_count_24h=switch_count_24h,
             latest_probe_at=latest_probe_at,
             protocol_cards=protocol_cards,
             changelog=changelog,
+            failure_windows=failure_windows[:12],
             timeline_rows=timeline_rows,
             legend=list(legend_map.values()),
             slot_minutes=slot_minutes,
             total_slots=total_slots,
         )
+
+    def delete_switch_event(self, event_id: str) -> bool:
+        """删除单条误报或过期的上游切换记录。"""
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM switch_events WHERE id = ?", (event_id,))
+            return cur.rowcount > 0
+
+    def update_switch_event_note(self, event_id: str, user_note: str) -> SwitchChangelogItem | None:
+        """更新单条上游切换记录的人工备注。"""
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE switch_events SET user_note = ? WHERE id = ?",
+                (user_note.strip(), event_id),
+            )
+            if cur.rowcount == 0:
+                return None
+            r = conn.execute("SELECT * FROM switch_events WHERE id = ?", (event_id,)).fetchone()
+            if r is None:
+                return None
+            return SwitchChangelogItem(
+                id=r["id"],
+                created_at=r["created_at"],
+                group_id=r["group_id"],
+                protocol=ProtocolType(r["protocol"]),
+                from_provider_id=r["from_provider_id"],
+                from_provider_name=r["from_provider_name"],
+                from_provider_color=r["from_provider_color"],
+                to_provider_id=r["to_provider_id"],
+                to_provider_name=r["to_provider_name"],
+                to_provider_color=r["to_provider_color"],
+                from_id_shape=r["from_id_shape"],
+                to_id_shape=r["to_id_shape"],
+                reason=r["reason"],
+                user_note=r["user_note"] or "",
+                probe_id=r["probe_id"],
+            )
+
+    def recompute_monitor_group(self, group_id: str) -> dict[str, int] | None:
+        """按当前生效的归属规则重算监控组全部历史观测，并干净重建真实切换日志。"""
+        group = self.get_monitor_group(group_id)
+        if group is None:
+            return None
+        rules = self.list_upstream_rules()
+        active_rule_ids = {r.id for r in rules if r.enabled}
+
+        with self._lock, self._connect() as conn:
+            obs_rows = conn.execute(
+                """
+                SELECT o.*, p.payload_json AS probe_payload
+                FROM monitor_observations o
+                LEFT JOIN probe_results p ON p.id = o.probe_id
+                WHERE o.group_id = ?
+                ORDER BY o.created_at ASC
+                """,
+                (group_id,),
+            ).fetchall()
+
+            existing_notes: dict[tuple[str, str], str] = {
+                (r["protocol"], r["probe_id"]): (r["user_note"] or "")
+                for r in conn.execute(
+                    "SELECT protocol, probe_id, user_note FROM switch_events WHERE group_id = ?",
+                    (group_id,),
+                ).fetchall()
+                if (r["user_note"] or "").strip()
+            }
+
+            recomputed: list[dict] = []
+            for r in obs_rows:
+                succeeded = bool(r["succeeded"])
+                proto = ProtocolType(r["protocol"])
+                prov_id = r["provider_id"]
+                prov_name = r["provider_name"]
+                prov_color = r["provider_color"]
+                evidences: list[str] = json.loads(r["evidences_json"] or "[]")
+                id_shape = r["response_id_shape"]
+
+                if not succeeded:
+                    prov_id, prov_name, prov_color = "unclassified", "未判定", "#94a3b8"
+                elif r["probe_payload"]:
+                    try:
+                        pr = ProbeResult.model_validate_json(r["probe_payload"])
+                        fp = pr.fingerprint
+                        id_shape = fp.response_id_shape or id_shape
+                        pid, pname, pcolor, pevs, _ = evaluate_upstream_attribution(
+                            rules=rules,
+                            protocol=pr.protocol,
+                            network=pr.network,
+                            response_headers=pr.raw.response_headers,
+                            response_id=fp.response_id,
+                            request_id=fp.request_id,
+                            system_fingerprint=fp.system_fingerprint,
+                            service_tier=fp.service_tier,
+                            extra_fields=fp.extra_signals,
+                            item_ids=fp.item_ids,
+                            thinking_signatures=fp.thinking_signatures,
+                            usage_fields=fp.usage_fields,
+                            prompt_cache_key=fp.prompt_cache_key,
+                            reasoning_style=fp.reasoning_style,
+                        )
+                        if pid == "unclassified":
+                            # 若原始探测本身曾通过穿透（非已废弃规则）命中现行有效规则，保留该穿透结论
+                            for pen in fp.penetration_evidences:
+                                if (
+                                    pen.status == "hit"
+                                    and pen.inferred_provider_id
+                                    and pen.inferred_provider_id in active_rule_ids
+                                ):
+                                    pid = pen.inferred_provider_id
+                                    pname = pen.inferred_provider_name or pname
+                                    pcolor = pen.inferred_provider_color or pcolor
+                                    if pen.summary:
+                                        pevs = list(dict.fromkeys([pen.summary, *pevs]))[:8]
+                                    break
+                        prov_id, prov_name, prov_color, evidences = pid, pname, pcolor, pevs
+                    except Exception:
+                        if prov_id == "builtin-gateway-rewritten-od":
+                            prov_id, prov_name, prov_color = (
+                                "unclassified",
+                                "未暴露底层上游（ID 已改写）",
+                                "#64748b",
+                            )
+                elif prov_id == "builtin-gateway-rewritten-od":
+                    prov_id, prov_name, prov_color = (
+                        "unclassified",
+                        "未暴露底层上游（ID 已改写）",
+                        "#64748b",
+                    )
+
+                try:
+                    ts = datetime.fromisoformat(r["created_at"].replace("Z", "+00:00")).timestamp()
+                except Exception:
+                    ts = 0.0
+
+                recomputed.append(
+                    {
+                        "id": r["id"],
+                        "created_at": r["created_at"],
+                        "ts": ts,
+                        "protocol": proto,
+                        "probe_id": r["probe_id"],
+                        "succeeded": succeeded,
+                        "response_id_shape": id_shape,
+                        "provider_id": prov_id,
+                        "provider_name": prov_name,
+                        "provider_color": prov_color,
+                        "evidences": evidences,
+                    }
+                )
+
+            # 同轮跨协议归属关联（45 秒窗口内同组多协议协同穿透）
+            rounds: list[list[dict]] = []
+            for item in recomputed:
+                if not rounds or abs(item["ts"] - rounds[-1][0]["ts"]) > 45.0:
+                    rounds.append([item])
+                else:
+                    rounds[-1].append(item)
+
+            for batch in rounds:
+                direct_hits = [
+                    x for x in batch if x["succeeded"] and x["provider_id"] != "unclassified"
+                ]
+                unique_ids = {x["provider_id"] for x in direct_hits}
+                if len(unique_ids) == 1 and direct_hits:
+                    ref = direct_hits[0]
+                    peer_names = ", ".join(dict.fromkeys(x["protocol"].value for x in direct_hits))
+                    for x in batch:
+                        if x["succeeded"] and x["provider_id"] == "unclassified":
+                            x["provider_id"] = ref["provider_id"]
+                            x["provider_name"] = ref["provider_name"]
+                            x["provider_color"] = ref["provider_color"]
+                            note = (
+                                f"本协议顶层 ID 被改写，经同轮 {peer_names} 协议穿透确认底层上游为 "
+                                f"{ref['provider_name']}"
+                            )
+                            x["evidences"] = list(dict.fromkeys([note, *x["evidences"]]))[:8]
+
+            # 写回观测归属，并按时间顺序干净重建切换记录
+            updated_obs = 0
+            for x in recomputed:
+                conn.execute(
+                    """
+                    UPDATE monitor_observations
+                    SET provider_id = ?, provider_name = ?, provider_color = ?, evidences_json = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        x["provider_id"],
+                        x["provider_name"],
+                        x["provider_color"],
+                        json.dumps(x["evidences"], ensure_ascii=False),
+                        x["id"],
+                    ),
+                )
+                updated_obs += 1
+
+            conn.execute("DELETE FROM switch_events WHERE group_id = ?", (group_id,))
+            last_good_by_proto: dict[str, dict] = {}
+            switches_rebuilt = 0
+            for x in recomputed:
+                if not x["succeeded"] or x["provider_id"] == "unclassified":
+                    continue
+                pkey = x["protocol"].value
+                prev = last_good_by_proto.get(pkey)
+                if prev is not None and prev["provider_id"] != x["provider_id"]:
+                    reason_parts: list[str] = []
+                    if prev["response_id_shape"] or x["response_id_shape"]:
+                        reason_parts.append(
+                            f"ID 形态由 {prev['response_id_shape'] or '无'} 变为 {x['response_id_shape'] or '无'}"
+                        )
+                    if x["evidences"]:
+                        reason_parts.append("；".join(x["evidences"][:2]))
+                    reason_text = "；".join(reason_parts) or "上游客户端特征归属发生变化"
+                    saved_note = existing_notes.get((pkey, x["probe_id"]), "")
+                    conn.execute(
+                        """
+                        INSERT INTO switch_events (
+                            id, created_at, group_id, protocol,
+                            from_provider_id, from_provider_name, from_provider_color,
+                            to_provider_id, to_provider_name, to_provider_color,
+                            from_id_shape, to_id_shape, reason, user_note, probe_id
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            f"sw-{uuid.uuid4().hex[:10]}",
+                            x["created_at"],
+                            group_id,
+                            pkey,
+                            prev["provider_id"],
+                            prev["provider_name"],
+                            prev["provider_color"],
+                            x["provider_id"],
+                            x["provider_name"],
+                            x["provider_color"],
+                            prev["response_id_shape"],
+                            x["response_id_shape"],
+                            reason_text,
+                            saved_note,
+                            x["probe_id"],
+                        ),
+                    )
+                    switches_rebuilt += 1
+                last_good_by_proto[pkey] = x
+
+            # 同步清理对应监控组历史告警中残留的废弃伪上游告警
+            conn.execute(
+                """
+                DELETE FROM drift_alerts
+                WHERE alert_type = 'upstream_switched'
+                  AND (previous_value = '中转重写层 (od-* 脱敏)' OR current_value = '中转重写层 (od-* 脱敏)')
+                """
+            )
+
+        return {"observations_recomputed": updated_obs, "switches_rebuilt": switches_rebuilt}
 
     def export_monitor_observations(self, group_id: str, limit: int = 500) -> list[dict]:
         """导出某监控组的原始观测时间序列（供 history.json 下载）。"""
@@ -1397,6 +1830,7 @@ class ProbeDatabase:
                     BenchmarkHistorySummary(
                         id=full.id,
                         created_at=full.created_at,
+                        channel_id=full.channel_id,
                         channel_name=full.channel_name,
                         base_url=full.base_url,
                         model=full.model,
@@ -1406,8 +1840,9 @@ class ProbeDatabase:
                         passed_cases=full.passed_cases,
                         total_cases=full.total_cases,
                         avg_latency_ms=full.avg_latency_ms,
-                        providers_seen=full.providers_seen,
+                        providers_seen=_sanitize_providers(full.providers_seen),
                         downgrade_signals=full.downgrade_signals,
+                        category_scores={c.category: c.score for c in full.categories},
                     )
                 )
             return out
@@ -1417,4 +1852,311 @@ class ProbeDatabase:
             row = conn.execute(
                 "SELECT payload_json FROM benchmark_runs WHERE id = ?", (run_id,)
             ).fetchone()
-            return BenchmarkRunResult.model_validate_json(row["payload_json"]) if row else None
+            if not row:
+                return None
+            full = BenchmarkRunResult.model_validate_json(row["payload_json"])
+            full.providers_seen = _sanitize_providers(full.providers_seen)
+            for c in full.cases:
+                if c.inferred_provider_name in _OBSOLETE_PROVIDER_LABELS:
+                    c.inferred_provider_name = "未暴露底层上游（ID 已改写）"
+            return full
+
+    def delete_benchmark_run(self, run_id: str) -> bool:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM benchmark_runs WHERE id = ?", (run_id,))
+            return cur.rowcount > 0
+
+    def get_benchmark_leaderboard(
+        self,
+        *,
+        sort_by: str = "best_score",
+        model_filter: str | None = None,
+        limit: int = 50,
+    ) -> list[LeaderboardEntry]:
+        """按（渠道 + 模型 + 协议）聚合历史智力评测并生成实时排行榜。"""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT payload_json FROM benchmark_runs ORDER BY created_at DESC LIMIT 500"
+            ).fetchall()
+
+        grouped: dict[tuple[str, str, str, str], list[BenchmarkRunResult]] = {}
+        keyword = (model_filter or "").strip().lower()
+        for r in rows:
+            full = BenchmarkRunResult.model_validate_json(r["payload_json"])
+            ch_label = (full.channel_name or full.base_url).strip()
+            if keyword and keyword not in full.model.lower() and keyword not in ch_label.lower():
+                continue
+            key = (ch_label, full.base_url, full.model, full.protocol.value)
+            grouped.setdefault(key, []).append(full)
+
+        entries: list[LeaderboardEntry] = []
+        for (ch_label, base_url, model, _), runs in grouped.items():
+            # runs 已按 created_at DESC 排序
+            latest = runs[0]
+            scores = [x.overall_score for x in runs]
+            latencies = [x.avg_latency_ms for x in runs if x.avg_latency_ms > 0]
+            total_passed = sum(x.passed_cases for x in runs)
+            total_cases = sum(x.total_cases for x in runs)
+            providers: list[str] = []
+            for x in runs:
+                for p in _sanitize_providers(x.providers_seen):
+                    if p not in providers:
+                        providers.append(p)
+            # 按维度取最近一次有效评测得分，避免早期参数未调优的历史拉低当前画像
+            cat_scores: dict[str, float] = {}
+            for x in runs:
+                for cat in x.categories:
+                    if cat.category not in cat_scores:
+                        cat_scores[cat.category] = cat.score
+
+            entries.append(
+                LeaderboardEntry(
+                    rank=0,
+                    channel_name=ch_label,
+                    base_url=base_url,
+                    model=model,
+                    protocol=latest.protocol,
+                    best_score=round(max(scores), 1),
+                    avg_score=round(sum(scores) / len(scores), 1),
+                    latest_score=round(latest.overall_score, 1),
+                    latest_grade=latest.grade,
+                    avg_latency_ms=round(sum(latencies) / len(latencies), 1) if latencies else 0.0,
+                    pass_rate=round((total_passed / max(1, total_cases)) * 100.0, 1),
+                    runs_count=len(runs),
+                    latest_run_id=latest.id,
+                    latest_at=latest.created_at,
+                    providers_seen=providers,
+                    downgrade_count=sum(1 for x in runs if len(x.downgrade_signals) > 0),
+                    category_scores=cat_scores,
+                )
+            )
+
+        if sort_by == "speed":
+            entries.sort(key=lambda e: (e.avg_latency_ms if e.avg_latency_ms > 0 else 999999.0, -e.best_score))
+        elif sort_by == "avg_score":
+            entries.sort(key=lambda e: (-e.avg_score, -e.best_score, e.avg_latency_ms))
+        elif sort_by == "latest_score":
+            entries.sort(key=lambda e: (-e.latest_score, -e.best_score, e.avg_latency_ms))
+        elif sort_by == "pass_rate":
+            entries.sort(key=lambda e: (-e.pass_rate, -e.best_score, e.avg_latency_ms))
+        elif sort_by.startswith("cat:"):
+            target_cat = sort_by[4:]
+            entries.sort(
+                key=lambda e: (
+                    -(e.category_scores.get(target_cat, -1.0)),
+                    -e.best_score,
+                    e.avg_latency_ms,
+                )
+            )
+        else:
+            entries.sort(key=lambda e: (-e.best_score, -e.latest_score, e.avg_latency_ms))
+
+        trimmed = entries[: max(1, min(limit, 100))]
+        for idx, item in enumerate(trimmed, start=1):
+            item.rank = idx
+        return trimmed
+
+    # ======================== 15 路底裤透视历史持久化 ========================
+
+    def save_prompt_audit(self, report: PromptAuditReport) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO prompt_audits (
+                    id, created_at, protocol, base_url, model, verdict,
+                    normalcy_level, transparency_score, payload_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    report.id,
+                    report.created_at,
+                    report.protocol.value,
+                    report.base_url,
+                    report.model,
+                    report.verdict,
+                    report.normalcy_level,
+                    report.transparency_score,
+                    report.model_dump_json(),
+                ),
+            )
+
+    def list_prompt_audits(self, limit: int = 30) -> list[PromptAuditHistorySummary]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT payload_json FROM prompt_audits ORDER BY created_at DESC LIMIT ?",
+                (max(1, min(limit, 100)),),
+            ).fetchall()
+            out: list[PromptAuditHistorySummary] = []
+            for r in rows:
+                rep = PromptAuditReport.model_validate_json(r["payload_json"])
+                out.append(
+                    PromptAuditHistorySummary(
+                        id=rep.id,
+                        created_at=rep.created_at,
+                        protocol=rep.protocol,
+                        base_url=rep.base_url,
+                        model=rep.model,
+                        verdict=rep.verdict,
+                        verdict_label=rep.verdict_label,
+                        normalcy_level=rep.normalcy_level,
+                        transparency_score=rep.transparency_score,
+                        upstream_nature=rep.upstream_nature,
+                        estimated_fixed_overhead_tokens=rep.estimated_fixed_overhead_tokens,
+                        estimated_billing_multiplier=rep.estimated_billing_multiplier,
+                        identity_mismatch=bool(rep.identity_mismatch_note),
+                    )
+                )
+            return out
+
+    def get_prompt_audit(self, audit_id: str) -> PromptAuditReport | None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT payload_json FROM prompt_audits WHERE id = ?", (audit_id,)
+            ).fetchone()
+            return PromptAuditReport.model_validate_json(row["payload_json"]) if row else None
+
+    def delete_prompt_audit(self, audit_id: str) -> bool:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM prompt_audits WHERE id = ?", (audit_id,))
+            return cur.rowcount > 0
+
+    # ======================== 自定义/远程同步智力题库 CRUD ========================
+
+    def list_custom_benchmark_cases(self, *, only_enabled: bool = False) -> list[CustomBenchmarkCase]:
+        where = "WHERE enabled = 1" if only_enabled else ""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT case_json FROM custom_benchmark_cases {where} ORDER BY updated_at DESC, title ASC"
+            ).fetchall()
+            return [CustomBenchmarkCase.model_validate_json(r["case_json"]) for r in rows]
+
+    def create_custom_benchmark_case(self, payload: CustomBenchmarkCaseCreate) -> CustomBenchmarkCase:
+        now = _utc_now()
+        cid = f"case-{uuid.uuid4().hex[:10]}"
+        item = CustomBenchmarkCase(id=cid, updated_at=now, **payload.model_dump())
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO custom_benchmark_cases (
+                    id, pack_id, pack_name, category, category_label, title,
+                    enabled, source_tag, case_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    item.id,
+                    item.pack_id,
+                    item.pack_name,
+                    item.category,
+                    item.category_label,
+                    item.title,
+                    1 if item.enabled else 0,
+                    item.source_tag,
+                    item.model_dump_json(),
+                    now,
+                ),
+            )
+        return item
+
+    def update_custom_benchmark_case(
+        self,
+        case_id: str,
+        payload: CustomBenchmarkCaseCreate,
+    ) -> CustomBenchmarkCase | None:
+        now = _utc_now()
+        with self._lock, self._connect() as conn:
+            exists = conn.execute(
+                "SELECT id FROM custom_benchmark_cases WHERE id = ?", (case_id,)
+            ).fetchone()
+            if exists is None:
+                return None
+            item = CustomBenchmarkCase(id=case_id, updated_at=now, **payload.model_dump())
+            conn.execute(
+                """
+                UPDATE custom_benchmark_cases
+                SET pack_id = ?, pack_name = ?, category = ?, category_label = ?,
+                    title = ?, enabled = ?, source_tag = ?, case_json = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    item.pack_id,
+                    item.pack_name,
+                    item.category,
+                    item.category_label,
+                    item.title,
+                    1 if item.enabled else 0,
+                    item.source_tag,
+                    item.model_dump_json(),
+                    now,
+                    case_id,
+                ),
+            )
+            return item
+
+    def delete_custom_benchmark_case(self, case_id: str) -> bool:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM custom_benchmark_cases WHERE id = ?", (case_id,))
+            return cur.rowcount > 0
+
+    def upsert_imported_benchmark_pack(
+        self,
+        cases: list[CustomBenchmarkCaseCreate],
+        *,
+        pack_id: str | None = None,
+        pack_name: str | None = None,
+        source_tag: str = "imported",
+    ) -> list[CustomBenchmarkCase]:
+        """批量导入或远程同步题库包，按 (pack_id, title) 幂等更新避免重复堆积。"""
+        now = _utc_now()
+        saved: list[CustomBenchmarkCase] = []
+        with self._lock, self._connect() as conn:
+            for raw in cases:
+                eff_pack_id = (pack_id or raw.pack_id or "imported").strip()
+                eff_pack_name = (pack_name or raw.pack_name or "同步题库包").strip()
+                existing = conn.execute(
+                    "SELECT id FROM custom_benchmark_cases WHERE pack_id = ? AND title = ?",
+                    (eff_pack_id, raw.title.strip()),
+                ).fetchone()
+                cid = existing["id"] if existing else f"case-{uuid.uuid4().hex[:10]}"
+                item = CustomBenchmarkCase(
+                    id=cid,
+                    updated_at=now,
+                    **raw.model_copy(
+                        update={
+                            "pack_id": eff_pack_id,
+                            "pack_name": eff_pack_name,
+                            "source_tag": source_tag,
+                        }
+                    ).model_dump(),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO custom_benchmark_cases (
+                        id, pack_id, pack_name, category, category_label, title,
+                        enabled, source_tag, case_json, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        pack_id = excluded.pack_id,
+                        pack_name = excluded.pack_name,
+                        category = excluded.category,
+                        category_label = excluded.category_label,
+                        title = excluded.title,
+                        enabled = excluded.enabled,
+                        source_tag = excluded.source_tag,
+                        case_json = excluded.case_json,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        item.id,
+                        item.pack_id,
+                        item.pack_name,
+                        item.category,
+                        item.category_label,
+                        item.title,
+                        1 if item.enabled else 0,
+                        item.source_tag,
+                        item.model_dump_json(),
+                        now,
+                    ),
+                )
+                saved.append(item)
+        return saved

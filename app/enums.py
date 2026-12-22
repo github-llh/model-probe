@@ -59,6 +59,7 @@ class CapabilityName(str, Enum):
     VISION = "vision"
     REASONING = "reasoning"
     PROMPT_CACHE = "prompt_cache"
+    ERROR_PROBE = "error_probe"
 
 
 class CapabilityStatus(str, Enum):

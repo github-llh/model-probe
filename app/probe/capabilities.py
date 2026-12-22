@@ -19,6 +19,7 @@ CAPABILITY_LABELS: dict[CapabilityName, str] = {
     CapabilityName.VISION: "多模态 Vision",
     CapabilityName.REASONING: "深度思考 / Reasoning",
     CapabilityName.PROMPT_CACHE: "Prompt Caching",
+    CapabilityName.ERROR_PROBE: "错误体上游穿透探针",
 }
 
 
@@ -131,6 +132,40 @@ async def run_capability_probe(
         status_code, elapsed_ms, payload, raw_text = await _send_json_probe(
             client, protocol, base_url, api_key, model, capability.value, custom_headers
         )
+        if capability == CapabilityName.ERROR_PROBE:
+            # 故意发送非法 temperature=999 观察错误体格式与可能透传的上游厂商关键字
+            from app.probe.fingerprint import detect_error_style
+
+            err_style = detect_error_style(raw_text) or "未知错误结构"
+            low = raw_text.lower()
+            leaked_hints: list[str] = []
+            for kw, vendor in (
+                ("deepseek", "DeepSeek"),
+                ("volcengine", "火山方舟"),
+                ("ark", "火山方舟 Ark"),
+                ("openai", "OpenAI"),
+                ("anthropic", "Anthropic"),
+                ("bedrock", "AWS Bedrock"),
+                ("vertex", "Google Vertex"),
+                ("dashscope", "阿里云百炼"),
+                ("siliconflow", "硅基流动"),
+                ("one_api", "One-API"),
+                ("new_api", "New-API"),
+                ("litellm", "LiteLLM"),
+            ):
+                if kw in low:
+                    leaked_hints.append(vendor)
+            hint_str = f"；透传厂商线索：{', '.join(dict.fromkeys(leaked_hints))}" if leaked_hints else ""
+            return CapabilityResult(
+                name=capability,
+                label=label,
+                status=CapabilityStatus.SUPPORTED if status_code and status_code >= 400 else CapabilityStatus.DEGRADED,
+                latency_ms=elapsed_ms,
+                http_status=status_code,
+                detail=f"HTTP {status_code} · {err_style}{hint_str} · 报文：{raw_text[:140]}",
+                evidence={"error_style": err_style, "leaked_vendors": leaked_hints, "raw_preview": raw_text[:400]},
+            )
+
         if not status_code or status_code >= 400 or payload is None:
             return CapabilityResult(
                 name=capability,

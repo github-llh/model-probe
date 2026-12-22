@@ -2,8 +2,10 @@
 
 import type {
   BatchMatrixResponse,
+  BenchmarkBankInfo,
   BenchmarkCaseResult,
   BenchmarkHistorySummary,
+  BenchmarkPkTargetPayload,
   BenchmarkRunResult,
   CapabilityName,
   ChannelCreatePayload,
@@ -11,14 +13,20 @@ import type {
   ChannelPublic,
   ChannelStatusOverview,
   ConcurrencyProbeResponse,
+  CustomBenchmarkCase,
+  CustomBenchmarkCaseCreate,
   DriftAlertItem,
   HistorySummaryItem,
+  LeaderboardEntry,
   MonitorGroupCreatePayload,
   MonitorGroupDashboard,
   MonitorGroupPublic,
   ProbeResult,
+  PromptAuditHistorySummary,
+  PromptAuditReport,
   ProtocolType,
   ProxyCompareResponse,
+  SwitchChangelogItem,
   UpstreamRule,
   UpstreamRuleUpsert,
 } from '@/types/probe'
@@ -89,6 +97,7 @@ export const api = {
     custom_headers?: Record<string, string>
     timeout_sec?: number
     stream?: boolean
+    deep_penetrate?: boolean
     capabilities?: CapabilityName[]
     save_history?: boolean
   }) =>
@@ -109,6 +118,7 @@ export const api = {
       custom_headers?: Record<string, string>
       timeout_sec?: number
       stream?: boolean
+      deep_penetrate?: boolean
       capabilities?: CapabilityName[]
       save_history?: boolean
     },
@@ -179,6 +189,7 @@ export const api = {
     custom_headers?: Record<string, string>
     timeout_sec?: number
     stream?: boolean
+    deep_penetrate?: boolean
     capabilities?: CapabilityName[]
   }) =>
     requestJson<ProxyCompareResponse>('/api/probes/compare-proxy', {
@@ -217,6 +228,7 @@ export const api = {
     concurrency: number
     timeout_sec?: number
     stream?: boolean
+    deep_penetrate?: boolean
     capabilities?: CapabilityName[]
     save_history?: boolean
   }) =>
@@ -224,6 +236,30 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+
+  auditHiddenPrompt: (payload: {
+    channel_id?: string | null
+    protocol?: ProtocolType
+    base_url?: string
+    api_key?: string
+    model: string
+    proxy_url?: string | null
+    custom_headers?: Record<string, string>
+    timeout_sec?: number
+  }) =>
+    requestJson<PromptAuditReport>('/api/probes/audit-prompt', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  listPromptAuditHistory: (limit = 30) =>
+    requestJson<PromptAuditHistorySummary[]>(`/api/probes/audit-prompt/history?limit=${limit}`),
+
+  getPromptAuditDetail: (id: string) =>
+    requestJson<PromptAuditReport>(`/api/probes/audit-prompt/${id}`),
+
+  deletePromptAudit: (id: string) =>
+    requestJson<{ ok: boolean }>(`/api/probes/audit-prompt/${id}`, { method: 'DELETE' }),
 
   listHistory: (params?: { channel_id?: string; limit?: number }) => {
     const qs = new URLSearchParams()
@@ -243,6 +279,8 @@ export const api = {
 
   ackAlert: (alertId: string) =>
     requestJson<{ ok: boolean }>(`/api/alerts/${alertId}/ack`, { method: 'POST' }),
+
+  ackAllAlerts: () => requestJson<{ acknowledged: number }>('/api/alerts/ack-all', { method: 'POST' }),
 
   // 上游归属规则
   listRules: () => requestJson<UpstreamRule[]>('/api/rules'),
@@ -275,11 +313,69 @@ export const api = {
       `/api/monitors/${id}/probe-now?hours=${hours}&slot_minutes=${slotMinutes}`,
       { method: 'POST' },
     ),
+  recomputeMonitor: (id: string, hours = 24, slotMinutes = 10) =>
+    requestJson<MonitorGroupDashboard>(
+      `/api/monitors/${id}/recompute?hours=${hours}&slot_minutes=${slotMinutes}`,
+      { method: 'POST' },
+    ),
+  patchSwitchEvent: (eventId: string, userNote: string) =>
+    requestJson<SwitchChangelogItem>(`/api/monitors/switches/${eventId}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ user_note: userNote }),
+    }),
+  deleteSwitchEvent: (eventId: string) =>
+    requestJson<{ ok: boolean }>(`/api/monitors/switches/${eventId}`, { method: 'DELETE' }),
 
-  // 模型智力检测与防降智评测
+  // 模型智力检测、可扩展多领域题库与远程同步
+  getBenchmarkBank: () => requestJson<BenchmarkBankInfo>('/api/benchmarks/bank'),
+  createBankCase: (payload: CustomBenchmarkCaseCreate) =>
+    requestJson<CustomBenchmarkCase>('/api/benchmarks/bank/cases', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateBankCase: (id: string, payload: CustomBenchmarkCaseCreate) =>
+    requestJson<CustomBenchmarkCase>(`/api/benchmarks/bank/cases/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  deleteBankCase: (id: string) =>
+    requestJson<{ ok: boolean }>(`/api/benchmarks/bank/cases/${id}`, { method: 'DELETE' }),
+  importBankPack: (payload: {
+    url?: string
+    pack_id?: string
+    pack_name?: string
+    cases?: CustomBenchmarkCaseCreate[]
+  }) =>
+    requestJson<CustomBenchmarkCase[]>('/api/benchmarks/bank/import', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
   listBenchmarkHistory: (limit = 40) =>
     requestJson<BenchmarkHistorySummary[]>(`/api/benchmarks/history?limit=${limit}`),
+  getBenchmarkLeaderboard: (params?: { sort_by?: string; model_filter?: string; limit?: number }) => {
+    const qs = new URLSearchParams()
+    if (params?.sort_by) qs.set('sort_by', params.sort_by)
+    if (params?.model_filter) qs.set('model_filter', params.model_filter)
+    if (params?.limit) qs.set('limit', String(params.limit))
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return requestJson<LeaderboardEntry[]>(`/api/benchmarks/leaderboard${suffix}`)
+  },
+  runBenchmarkPk: (payload: {
+    targets: BenchmarkPkTargetPayload[]
+    categories: string[]
+    needle_context_chars?: number
+    max_tokens?: number
+    timeout_sec?: number
+    save_history?: boolean
+  }) =>
+    requestJson<BenchmarkRunResult[]>('/api/benchmarks/pk', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   getBenchmarkDetail: (id: string) => requestJson<BenchmarkRunResult>(`/api/benchmarks/${id}`),
+  deleteBenchmarkRun: (id: string) =>
+    requestJson<{ ok: boolean }>(`/api/benchmarks/${id}`, { method: 'DELETE' }),
 
   async runBenchmarkStream(
     payload: {
@@ -291,6 +387,8 @@ export const api = {
       proxy_url?: string | null
       categories: string[]
       needle_context_chars: number
+      max_tokens?: number
+      include_custom_cases?: boolean
       timeout_sec?: number
       save_history?: boolean
     },

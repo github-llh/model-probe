@@ -30,6 +30,9 @@ export function ChannelsPage({ channels, onChanged }: ChannelsPageProps) {
   const [defaultModel, setDefaultModel] = useState(PROTOCOL_PRESETS.openai_chat.model)
   const [modelsText, setModelsText] = useState('gpt-4o-mini, gpt-4o')
   const [proxyUrl, setProxyUrl] = useState('')
+  const [clearProxy, setClearProxy] = useState(false)
+  const [editingHasProxy, setEditingHasProxy] = useState(false)
+  const [customHeadersText, setCustomHeadersText] = useState('')
   const [notes, setNotes] = useState('')
   const [monitorEnabled, setMonitorEnabled] = useState(false)
   const [monitorInterval, setMonitorInterval] = useState(300)
@@ -47,6 +50,9 @@ export function ChannelsPage({ channels, onChanged }: ChannelsPageProps) {
     setDefaultModel(PROTOCOL_PRESETS.openai_chat.model)
     setModelsText('gpt-4o-mini, gpt-4o')
     setProxyUrl('')
+    setClearProxy(false)
+    setEditingHasProxy(false)
+    setCustomHeadersText('')
     setNotes('')
     setMonitorEnabled(false)
     setMonitorInterval(300)
@@ -61,6 +67,13 @@ export function ChannelsPage({ channels, onChanged }: ChannelsPageProps) {
     setDefaultModel(ch.default_model)
     setModelsText(ch.models.join(', '))
     setProxyUrl('')
+    setClearProxy(false)
+    setEditingHasProxy(ch.has_proxy)
+    setCustomHeadersText(
+      Object.entries(ch.custom_headers ?? {})
+        .map(([k, v]) => `${k}: ${v}`)
+        .join('\n'),
+    )
     setNotes(ch.notes)
     setMonitorEnabled(ch.monitor_enabled)
     setMonitorInterval(ch.monitor_interval_sec)
@@ -90,6 +103,18 @@ export function ChannelsPage({ channels, onChanged }: ChannelsPageProps) {
         .map((m) => m.trim())
         .filter(Boolean)
 
+      const customHeaders: Record<string, string> = {}
+      for (const line of customHeadersText.split('\n')) {
+        const idx = line.indexOf(':')
+        if (idx > 0) {
+          const k = line.slice(0, idx).trim()
+          const v = line.slice(idx + 1).trim()
+          if (k) customHeaders[k] = v
+        }
+      }
+
+      const resolvedProxy = clearProxy ? '' : proxyUrl.trim() ? proxyUrl.trim() : undefined
+
       const payload: ChannelCreatePayload = {
         name: name.trim(),
         protocol,
@@ -97,8 +122,8 @@ export function ChannelsPage({ channels, onChanged }: ChannelsPageProps) {
         api_key: apiKey.trim(),
         default_model: defaultModel.trim(),
         models,
-        proxy_url: proxyUrl.trim() || undefined,
-        custom_headers: {},
+        proxy_url: resolvedProxy,
+        custom_headers: customHeaders,
         notes: notes.trim(),
         monitor_enabled: monitorEnabled,
         monitor_interval_sec: monitorInterval,
@@ -224,15 +249,48 @@ export function ChannelsPage({ channels, onChanged }: ChannelsPageProps) {
             />
           </div>
           <div>
-            <label className="mb-1 block text-xs font-medium text-slate-700">独立代理（可选）</label>
+            <label className="mb-1 block text-xs font-medium text-slate-700">
+              独立代理（可选）
+              {editingId && editingHasProxy && (
+                <span className="font-normal text-slate-400">（留空保持原代理）</span>
+              )}
+            </label>
             <input
               type="text"
               value={proxyUrl}
+              disabled={clearProxy}
               onChange={(e) => setProxyUrl(e.target.value)}
               placeholder="http://127.0.0.1:7890"
-              className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-xs"
+              className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-xs disabled:bg-slate-100"
             />
+            {editingId && editingHasProxy && (
+              <label className="mt-1 flex cursor-pointer items-center gap-1.5 text-[11px] text-rose-600">
+                <input
+                  type="checkbox"
+                  checked={clearProxy}
+                  onChange={(e) => {
+                    setClearProxy(e.target.checked)
+                    if (e.target.checked) setProxyUrl('')
+                  }}
+                  className="h-3 w-3 rounded border-slate-300 text-rose-600"
+                />
+                清除当前已保存代理（恢复直连）
+              </label>
+            )}
           </div>
+        </div>
+
+        <div>
+          <label className="mb-1 block text-xs font-medium text-slate-700">
+            自定义请求头（可选，每行一条 Key: Value）
+          </label>
+          <textarea
+            rows={2}
+            value={customHeadersText}
+            onChange={(e) => setCustomHeadersText(e.target.value)}
+            placeholder={'HTTP-Referer: https://your-app.example\nX-Title: ModelProbe'}
+            className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-xs"
+          />
         </div>
 
         <div>
@@ -331,6 +389,9 @@ export function ChannelsPage({ channels, onChanged }: ChannelsPageProps) {
                     <span>Key：{ch.has_api_key ? ch.api_key_masked : '未配置'}</span>
                     <span>默认模型：{ch.default_model || '—'}</span>
                     {ch.has_proxy && <span>代理：{ch.proxy_url_masked}</span>}
+                    {Object.keys(ch.custom_headers ?? {}).length > 0 && (
+                      <span>自定义头：{Object.keys(ch.custom_headers).length} 个</span>
+                    )}
                   </div>
                   {ch.notes && <div className="mt-1 text-xs text-slate-500">备注：{ch.notes}</div>}
                 </div>

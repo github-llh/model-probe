@@ -1,27 +1,34 @@
-import { useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import {
   Activity,
   AlertCircle,
   Code2,
+  Eye,
   GitCompare,
+  History,
   Layers,
   Loader2,
   Play,
   RefreshCw,
+  Trash2,
 } from 'lucide-react'
 import { api } from '@/api/client'
 import { CapabilityMatrix } from '@/components/CapabilityMatrix'
 import { LatencyWaterfall } from '@/components/LatencyWaterfall'
+import { PromptAuditPanel } from '@/components/PromptAuditPanel'
 import { StatusBadge } from '@/components/StatusBadge'
 import { UpstreamTraceBar } from '@/components/UpstreamTraceBar'
 import {
   EXTRA_CAPABILITY_OPTIONS,
   formatMs,
+  formatTimeShort,
   PROTOCOL_OPTIONS,
   type CapabilityName,
   type ChannelPublic,
   type ConcurrencyProbeResponse,
   type ProbeResult,
+  type PromptAuditHistorySummary,
+  type PromptAuditReport,
   type ProtocolType,
   type ProxyCompareResponse,
 } from '@/types/probe'
@@ -35,7 +42,7 @@ interface QuickProbePageProps {
   onProbeCompleted: () => void
 }
 
-type ProbeMode = 'single' | 'proxy_compare' | 'concurrency'
+type ProbeMode = 'single' | 'proxy_compare' | 'concurrency' | 'prompt_audit'
 
 /** 单点深检工作台：支持 SSE 实时链路探测、直连 vs 代理对比与并发压测。 */
 export function QuickProbePage({ channels, onInspect, onProbeCompleted }: QuickProbePageProps) {
@@ -48,6 +55,7 @@ export function QuickProbePage({ channels, onInspect, onProbeCompleted }: QuickP
   const [availableModels, setAvailableModels] = useState<string[]>([])
   const [proxyUrl, setProxyUrl] = useState('')
   const [stream, setStream] = useState(true)
+  const [deepPenetrate, setDeepPenetrate] = useState(true)
   const [timeoutSec, setTimeoutSec] = useState(25)
   const [concurrency, setConcurrency] = useState(4)
   const [selectedCaps, setSelectedCaps] = useState<CapabilityName[]>([])
@@ -60,6 +68,23 @@ export function QuickProbePage({ channels, onInspect, onProbeCompleted }: QuickP
   const [singleResult, setSingleResult] = useState<ProbeResult | null>(null)
   const [compareResult, setCompareResult] = useState<ProxyCompareResponse | null>(null)
   const [burstResult, setBurstResult] = useState<ConcurrencyProbeResponse | null>(null)
+  const [promptAuditResult, setPromptAuditResult] = useState<PromptAuditReport | null>(null)
+  const [auditHistory, setAuditHistory] = useState<PromptAuditHistorySummary[]>([])
+
+  const loadAuditHistory = useCallback(async () => {
+    try {
+      const list = await api.listPromptAuditHistory(20)
+      setAuditHistory(list)
+    } catch {
+      // 忽略瞬时错误
+    }
+  }, [])
+
+  useEffect(() => {
+    if (mode === 'prompt_audit') {
+      void loadAuditHistory()
+    }
+  }, [mode, loadAuditHistory])
 
   function handleSelectChannel(cid: string) {
     setSelectedChannelId(cid)
@@ -128,6 +153,7 @@ export function QuickProbePage({ channels, onInspect, onProbeCompleted }: QuickP
       if (mode === 'single') {
         setCompareResult(null)
         setBurstResult(null)
+        setPromptAuditResult(null)
         const res = await api.quickProbeStream(
           {
             channel_id: selectedChannelId || null,
@@ -138,6 +164,7 @@ export function QuickProbePage({ channels, onInspect, onProbeCompleted }: QuickP
             proxy_url: proxyUrl.trim() || undefined,
             timeout_sec: timeoutSec,
             stream,
+            deep_penetrate: deepPenetrate,
             capabilities: selectedCaps,
             save_history: true,
           },
@@ -156,6 +183,7 @@ export function QuickProbePage({ channels, onInspect, onProbeCompleted }: QuickP
       } else if (mode === 'proxy_compare') {
         setSingleResult(null)
         setBurstResult(null)
+        setPromptAuditResult(null)
         const res = await api.compareProxy({
           channel_id: selectedChannelId || null,
           protocol,
@@ -169,9 +197,25 @@ export function QuickProbePage({ channels, onInspect, onProbeCompleted }: QuickP
         })
         setCompareResult(res)
         onProbeCompleted()
+      } else if (mode === 'prompt_audit') {
+        setSingleResult(null)
+        setCompareResult(null)
+        setBurstResult(null)
+        const res = await api.auditHiddenPrompt({
+          channel_id: selectedChannelId || null,
+          protocol,
+          base_url: baseUrl.trim() || undefined,
+          api_key: apiKey.trim() || undefined,
+          model: model.trim(),
+          proxy_url: proxyUrl.trim() || undefined,
+          timeout_sec: Math.max(timeoutSec, 45),
+        })
+        setPromptAuditResult(res)
+        void loadAuditHistory()
       } else {
         setSingleResult(null)
         setCompareResult(null)
+        setPromptAuditResult(null)
         const res = await api.concurrencyProbe({
           channel_id: selectedChannelId || null,
           protocol,
@@ -202,6 +246,7 @@ export function QuickProbePage({ channels, onInspect, onProbeCompleted }: QuickP
             {(
               [
                 ['single', '单点深检（实时追踪）', Activity],
+                ['prompt_audit', '15 路底裤透视 & Diff', Eye],
                 ['proxy_compare', '直连 vs 代理双路对比', GitCompare],
                 ['concurrency', '并发压测 / 轮询漂移检测', Layers],
               ] as const
@@ -358,13 +403,28 @@ export function QuickProbePage({ channels, onInspect, onProbeCompleted }: QuickP
                 onChange={(e) => setStream(e.target.checked)}
                 className="h-3.5 w-3.5 rounded border-slate-300 text-indigo-600"
               />
-              SSE 流式测速
+              SSE 流式
             </label>
+
+            {mode === 'single' && (
+              <label
+                className="mb-2 flex cursor-pointer items-center gap-1.5 text-xs font-medium text-indigo-700"
+                title="当顶层响应 ID 被网关改写遮蔽时，自动并发执行非流式对比、0 Token 错误体探针与同源跨协议签名穿透"
+              >
+                <input
+                  type="checkbox"
+                  checked={deepPenetrate}
+                  onChange={(e) => setDeepPenetrate(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded border-slate-300 text-indigo-600"
+                />
+                自动深度穿透上游
+              </label>
+            )}
           </div>
         </div>
 
         {/* 扩展能力探针勾选（单点 & 双路模式） */}
-        {mode !== 'concurrency' && (
+        {(mode === 'single' || mode === 'proxy_compare') && (
           <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-slate-100 pt-3.5">
             <span className="text-xs font-medium text-slate-600">附加能力探针（按需勾选）：</span>
             {EXTRA_CAPABILITY_OPTIONS.map((cap) => {
@@ -401,7 +461,15 @@ export function QuickProbePage({ channels, onInspect, onProbeCompleted }: QuickP
             className="inline-flex items-center gap-2 rounded-lg bg-indigo-600 px-5 py-2 text-xs font-semibold text-white shadow-xs hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-60"
           >
             {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />}
-            {loading ? '正在深度探测...' : mode === 'single' ? '开始单点深检' : mode === 'proxy_compare' ? '执行直连 vs 代理对比' : `发起 ${concurrency} 路并发压测`}
+            {loading
+              ? '正在深度探测...'
+              : mode === 'single'
+                ? '开始单点深检'
+                : mode === 'prompt_audit'
+                  ? '开始 15 路底裤透视 & 可视化 Diff'
+                  : mode === 'proxy_compare'
+                    ? '执行直连 vs 代理对比'
+                    : `发起 ${concurrency} 路并发压测`}
           </button>
         </div>
 
@@ -425,7 +493,109 @@ export function QuickProbePage({ channels, onInspect, onProbeCompleted }: QuickP
         )}
       </div>
 
-      {/* 结果区 1：单点深检结果 */}
+      {/* 结果区 1：15 路底裤透视结果 + 持久化历史 */}
+      {promptAuditResult && <PromptAuditPanel report={promptAuditResult} />}
+
+      {mode === 'prompt_audit' && auditHistory.length > 0 && (
+        <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xs">
+          <div className="flex items-center justify-between border-b border-slate-200 px-4 py-3">
+            <div className="flex items-center gap-2">
+              <History className="h-4 w-4 text-indigo-600" />
+              <h3 className="text-xs font-semibold text-slate-900">
+                15 路底裤透视历史报告 ({auditHistory.length})
+              </h3>
+            </div>
+            <span className="text-[11px] text-slate-400">每次透视报告已自动保存至本地 SQLite，随时回看完整 Diff</span>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="border-b border-slate-200 bg-slate-50 text-slate-600">
+                <tr>
+                  <th className="px-4 py-2 font-medium">时间</th>
+                  <th className="px-4 py-2 font-medium">模型 / 协议</th>
+                  <th className="px-4 py-2 font-medium">上游性质 / 结论</th>
+                  <th className="px-4 py-2 font-medium">透明度评分</th>
+                  <th className="px-4 py-2 font-medium">前置开销 / 计费倍率</th>
+                  <th className="px-4 py-2 font-medium">操作</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {auditHistory.map((item) => (
+                  <tr key={item.id} className="hover:bg-slate-50">
+                    <td className="px-4 py-2 font-mono text-[11px] text-slate-500">
+                      {formatTimeShort(item.created_at)}
+                    </td>
+                    <td className="px-4 py-2">
+                      <div className="font-mono font-semibold text-slate-900">{item.model}</div>
+                      <div className="max-w-[200px] truncate font-mono text-[10px] text-slate-400">
+                        {item.protocol} · {item.base_url}
+                      </div>
+                    </td>
+                    <td className="px-4 py-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span
+                          className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                            item.normalcy_level === 'normal'
+                              ? 'bg-emerald-50 text-emerald-700'
+                              : item.normalcy_level === 'suspicious'
+                                ? 'bg-rose-50 text-rose-700'
+                                : 'bg-amber-50 text-amber-800'
+                          }`}
+                        >
+                          {item.verdict_label}
+                        </span>
+                        {item.identity_mismatch && (
+                          <span className="rounded bg-rose-100 px-1.5 py-0.5 text-[10px] font-semibold text-rose-700">
+                            身份不符
+                          </span>
+                        )}
+                      </div>
+                      <div className="mt-0.5 text-[11px] text-slate-500">{item.upstream_nature}</div>
+                    </td>
+                    <td className="px-4 py-2 font-mono font-bold text-slate-800">
+                      {item.transparency_score} / 100
+                    </td>
+                    <td className="px-4 py-2 font-mono text-slate-700">
+                      {item.estimated_fixed_overhead_tokens !== null &&
+                      item.estimated_fixed_overhead_tokens !== undefined
+                        ? `+${item.estimated_fixed_overhead_tokens} tok`
+                        : '—'}{' '}
+                      / {item.estimated_billing_multiplier ? `${item.estimated_billing_multiplier}x` : '—'}
+                    </td>
+                    <td className="px-4 py-2">
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const rep = await api.getPromptAuditDetail(item.id)
+                            setPromptAuditResult(rep)
+                          }}
+                          className="font-medium text-indigo-600 hover:underline"
+                        >
+                          打开报告
+                        </button>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await api.deletePromptAudit(item.id)
+                            if (promptAuditResult?.id === item.id) setPromptAuditResult(null)
+                            void loadAuditHistory()
+                          }}
+                          className="rounded p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
+                          title="删除取证报告"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
       {singleResult && (
         <div className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-5 py-3.5 shadow-xs">

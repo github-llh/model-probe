@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react'
-import { Download, Grid, Loader2, Play } from 'lucide-react'
+import { Download, Grid, Loader2, Play, Trophy } from 'lucide-react'
 import { api } from '@/api/client'
 import { StatusBadge } from '@/components/StatusBadge'
 import {
@@ -16,7 +16,7 @@ interface BatchMatrixPageProps {
 }
 
 type StatusFilter = 'all' | 'healthy' | 'abnormal' | 'drift'
-type SortKey = 'default' | 'ttft' | 'total'
+type SortKey = 'default' | 'ttft' | 'total' | 'tps'
 
 /** 多渠道/多模型横向批量对比矩阵页面。 */
 export function BatchMatrixPage({ channels, onInspect, onProbeCompleted }: BatchMatrixPageProps) {
@@ -100,9 +100,30 @@ export function BatchMatrixPage({ channels, onInspect, onProbeCompleted }: Batch
       list.sort((a, b) => (a.metrics.ttft_ms ?? 999999) - (b.metrics.ttft_ms ?? 999999))
     } else if (sortBy === 'total') {
       list.sort((a, b) => (a.metrics.total_ms || 999999) - (b.metrics.total_ms || 999999))
+    } else if (sortBy === 'tps') {
+      list.sort((a, b) => (b.metrics.tps ?? -1) - (a.metrics.tps ?? -1))
     }
     return list
   }, [batchResult, filter, sortBy])
+
+  const batchBenchmarks = useMemo(() => {
+    if (!batchResult || batchResult.results.length === 0) return null
+    const okList = batchResult.results.filter(
+      (r) => r.status === 'healthy' || r.status === 'degraded' || r.status === 'model_drift',
+    )
+    const fastestTtft = [...okList]
+      .filter((r) => r.metrics.ttft_ms !== null && r.metrics.ttft_ms !== undefined)
+      .sort((a, b) => (a.metrics.ttft_ms ?? 999999) - (b.metrics.ttft_ms ?? 999999))[0]
+    const fastestTotal = [...okList]
+      .filter((r) => r.metrics.total_ms > 0)
+      .sort((a, b) => a.metrics.total_ms - b.metrics.total_ms)[0]
+    const highestTps = [...okList]
+      .filter((r) => (r.metrics.tps ?? 0) > 0)
+      .sort((a, b) => (b.metrics.tps ?? 0) - (a.metrics.tps ?? 0))[0]
+    const maxTtft = Math.max(1, ...batchResult.results.map((r) => r.metrics.ttft_ms ?? 0))
+    const maxTotal = Math.max(1, ...batchResult.results.map((r) => r.metrics.total_ms || 0))
+    return { fastestTtft, fastestTotal, highestTps, maxTtft, maxTotal }
+  }, [batchResult])
 
   function handleExportJson() {
     if (!batchResult) return
@@ -245,8 +266,9 @@ export function BatchMatrixPage({ channels, onInspect, onProbeCompleted }: Batch
                 className="rounded-lg border border-slate-200 px-2.5 py-1 text-xs"
               >
                 <option value="default">默认排序</option>
-                <option value="ttft">按 TTFT 从快到慢</option>
-                <option value="total">按总耗时从快到慢</option>
+                <option value="ttft">按 TTFT 从快到慢排名</option>
+                <option value="total">按总耗时从快到慢排名</option>
+                <option value="tps">按吞吐 TPS 从高到低排名</option>
               </select>
               <button
                 type="button"
@@ -259,23 +281,94 @@ export function BatchMatrixPage({ channels, onInspect, onProbeCompleted }: Batch
             </div>
           </div>
 
+          {/* 速度榜首快捷摘要 */}
+          {batchBenchmarks && (batchBenchmarks.fastestTtft || batchBenchmarks.highestTps) && (
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+              {batchBenchmarks.fastestTtft && (
+                <div className="flex items-center justify-between rounded-xl border border-emerald-200 bg-emerald-50/50 px-3.5 py-2.5 text-xs">
+                  <div>
+                    <div className="flex items-center gap-1 text-[11px] font-semibold text-emerald-800">
+                      <Trophy className="h-3.5 w-3.5 text-amber-500" />
+                      最快首字 TTFT
+                    </div>
+                    <div className="mt-0.5 font-mono text-slate-800">
+                      {batchBenchmarks.fastestTtft.channel_name ?? '目标'} / {batchBenchmarks.fastestTtft.model}
+                    </div>
+                  </div>
+                  <span className="font-mono text-sm font-bold text-emerald-700">
+                    {formatMs(batchBenchmarks.fastestTtft.metrics.ttft_ms)}
+                  </span>
+                </div>
+              )}
+              {batchBenchmarks.fastestTotal && (
+                <div className="flex items-center justify-between rounded-xl border border-sky-200 bg-sky-50/50 px-3.5 py-2.5 text-xs">
+                  <div>
+                    <div className="text-[11px] font-semibold text-sky-800">最快总耗时</div>
+                    <div className="mt-0.5 font-mono text-slate-800">
+                      {batchBenchmarks.fastestTotal.channel_name ?? '目标'} / {batchBenchmarks.fastestTotal.model}
+                    </div>
+                  </div>
+                  <span className="font-mono text-sm font-bold text-sky-700">
+                    {formatMs(batchBenchmarks.fastestTotal.metrics.total_ms)}
+                  </span>
+                </div>
+              )}
+              {batchBenchmarks.highestTps && (
+                <div className="flex items-center justify-between rounded-xl border border-indigo-200 bg-indigo-50/50 px-3.5 py-2.5 text-xs">
+                  <div>
+                    <div className="text-[11px] font-semibold text-indigo-800">最高流式吞吐 TPS</div>
+                    <div className="mt-0.5 font-mono text-slate-800">
+                      {batchBenchmarks.highestTps.channel_name ?? '目标'} / {batchBenchmarks.highestTps.model}
+                    </div>
+                  </div>
+                  <span className="font-mono text-sm font-bold text-indigo-700">
+                    {batchBenchmarks.highestTps.metrics.tps}/s
+                  </span>
+                </div>
+              )}
+            </div>
+          )}
+
           <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white shadow-xs">
             <table className="w-full text-left text-xs">
               <thead className="border-b border-slate-200 bg-slate-50 text-slate-600">
                 <tr>
+                  <th className="w-12 px-3 py-2.5 font-medium">名次</th>
                   <th className="px-4 py-2.5 font-medium">渠道</th>
                   <th className="px-4 py-2.5 font-medium">请求模型 → 实际返回</th>
                   <th className="px-4 py-2.5 font-medium">状态</th>
                   <th className="px-4 py-2.5 font-medium">上游网关 &amp; IP</th>
-                  <th className="px-4 py-2.5 font-medium">TTFT</th>
-                  <th className="px-4 py-2.5 font-medium">总耗时</th>
+                  <th className="w-32 px-4 py-2.5 font-medium">TTFT</th>
+                  <th className="w-32 px-4 py-2.5 font-medium">总耗时</th>
                   <th className="px-4 py-2.5 font-medium">TPS</th>
                   <th className="px-4 py-2.5 font-medium">操作</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {displayedResults.map((r) => (
+                {displayedResults.map((r, idx) => {
+                  const ttftPct =
+                    r.metrics.ttft_ms && batchBenchmarks
+                      ? Math.max(5, Math.round((r.metrics.ttft_ms / batchBenchmarks.maxTtft) * 100))
+                      : 0
+                  const totalPct =
+                    r.metrics.total_ms && batchBenchmarks
+                      ? Math.max(5, Math.round((r.metrics.total_ms / batchBenchmarks.maxTotal) * 100))
+                      : 0
+                  const rankCls =
+                    idx === 0
+                      ? 'bg-amber-100 text-amber-800'
+                      : idx === 1
+                        ? 'bg-slate-200 text-slate-700'
+                        : idx === 2
+                          ? 'bg-orange-100 text-orange-800'
+                          : 'bg-slate-100 text-slate-500'
+                  return (
                   <tr key={r.id} className="hover:bg-slate-50">
+                    <td className="px-3 py-2.5">
+                      <span className={`inline-flex rounded-full px-1.5 py-0.5 font-mono text-[10px] font-bold ${rankCls}`}>
+                        #{idx + 1}
+                      </span>
+                    </td>
                     <td className="px-4 py-2.5">
                       <div className="font-medium text-slate-900">{r.channel_name ?? '临时目标'}</div>
                       <div className="font-mono text-[11px] text-slate-400">{r.protocol}</div>
@@ -311,8 +404,22 @@ export function BatchMatrixPage({ channels, onInspect, onProbeCompleted }: Batch
                         {r.network.proxy_used ? r.network.proxy_display : r.network.resolved_ip ?? '—'}
                       </div>
                     </td>
-                    <td className="px-4 py-2.5 font-mono text-slate-800">{formatMs(r.metrics.ttft_ms)}</td>
-                    <td className="px-4 py-2.5 font-mono text-slate-800">{formatMs(r.metrics.total_ms)}</td>
+                    <td className="px-4 py-2.5 font-mono text-slate-800">
+                      <div>{formatMs(r.metrics.ttft_ms)}</div>
+                      {ttftPct > 0 && (
+                        <div className="mt-1 h-1.5 w-20 overflow-hidden rounded-full bg-slate-100">
+                          <div className="h-full rounded-full bg-indigo-500" style={{ width: `${ttftPct}%` }} />
+                        </div>
+                      )}
+                    </td>
+                    <td className="px-4 py-2.5 font-mono text-slate-800">
+                      <div>{formatMs(r.metrics.total_ms)}</div>
+                      {totalPct > 0 && (
+                        <div className="mt-1 h-1.5 w-20 overflow-hidden rounded-full bg-slate-100">
+                          <div className="h-full rounded-full bg-sky-500" style={{ width: `${totalPct}%` }} />
+                        </div>
+                      )}
+                    </td>
                     <td className="px-4 py-2.5 font-mono text-slate-700">
                       {r.metrics.tps ? `${r.metrics.tps}/s` : '—'}
                     </td>
@@ -326,7 +433,8 @@ export function BatchMatrixPage({ channels, onInspect, onProbeCompleted }: Batch
                       </button>
                     </td>
                   </tr>
-                ))}
+                  )
+                })}
               </tbody>
             </table>
           </div>

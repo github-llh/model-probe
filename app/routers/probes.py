@@ -7,7 +7,7 @@ import json
 from collections.abc import AsyncGenerator
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 
 from app.config import settings
@@ -20,6 +20,7 @@ from app.probe.engine import (
     run_proxy_compare,
     run_single_probe,
 )
+from app.probe.prompt_audit import run_hidden_prompt_audit
 from app.schemas import (
     BatchMatrixRequest,
     BatchMatrixResponse,
@@ -27,6 +28,9 @@ from app.schemas import (
     ConcurrencyProbeRequest,
     ConcurrencyProbeResponse,
     ProbeResult,
+    PromptAuditHistorySummary,
+    PromptAuditReport,
+    PromptAuditRequest,
     ProxyCompareRequest,
     ProxyCompareResponse,
     QuickProbeRequest,
@@ -139,6 +143,7 @@ async def quick_probe(payload: QuickProbeRequest, request: Request) -> ProbeResu
         custom_headers=headers,
         timeout_sec=payload.timeout_sec,
         stream=payload.stream,
+        deep_penetrate=payload.deep_penetrate,
         capabilities=payload.capabilities,
         channel_id=ch_id,
         channel_name=ch_name,
@@ -183,6 +188,7 @@ async def quick_probe_stream(payload: QuickProbeRequest, request: Request) -> St
                 custom_headers=headers,
                 timeout_sec=payload.timeout_sec,
                 stream=payload.stream,
+                deep_penetrate=payload.deep_penetrate,
                 capabilities=payload.capabilities,
                 channel_id=ch_id,
                 channel_name=ch_name,
@@ -242,6 +248,7 @@ async def compare_proxy(payload: ProxyCompareRequest, request: Request) -> Proxy
         custom_headers=headers,
         timeout_sec=payload.timeout_sec,
         stream=payload.stream,
+        deep_penetrate=payload.deep_penetrate,
         capabilities=payload.capabilities,
         channel_id=ch_id,
         channel_name=ch_name,
@@ -315,6 +322,7 @@ async def batch_matrix(payload: BatchMatrixRequest, request: Request) -> BatchMa
         concurrency=bounded,
         timeout_sec=payload.timeout_sec,
         stream=payload.stream,
+        deep_penetrate=payload.deep_penetrate,
         capabilities=payload.capabilities,
         transport=transport,
         upstream_rules=db.list_upstream_rules(),
@@ -323,3 +331,62 @@ async def batch_matrix(payload: BatchMatrixRequest, request: Request) -> BatchMa
         for res in batch.results:
             db.save_probe_result(res)
     return batch
+
+
+@router.post("/audit-prompt", response_model=PromptAuditReport)
+async def audit_hidden_prompt(
+    payload: PromptAuditRequest,
+    request: Request,
+) -> PromptAuditReport:
+    """15 路隐藏 Prompt 注入与模型验真底裤深度审计，自动持久化保存报告。"""
+    db = _get_db(request)
+    protocol, base_url, api_key, proxy_url, headers, _, _ = _resolve_target(
+        db,
+        channel_id=payload.channel_id,
+        protocol=payload.protocol,
+        base_url=payload.base_url,
+        api_key=payload.api_key,
+        proxy_url=payload.proxy_url,
+        custom_headers=payload.custom_headers,
+    )
+    transport = getattr(request.app.state, "http_transport", None)
+    report = await run_hidden_prompt_audit(
+        protocol=protocol,
+        base_url=base_url,
+        api_key=api_key,
+        model=payload.model.strip(),
+        proxy_url=proxy_url,
+        custom_headers=headers,
+        timeout_sec=payload.timeout_sec,
+        upstream_rules=db.list_upstream_rules(),
+        transport=transport,
+    )
+    db.save_prompt_audit(report)
+    return report
+
+
+@router.get("/audit-prompt/history", response_model=list[PromptAuditHistorySummary])
+async def list_prompt_audit_history(
+    request: Request,
+    limit: int = Query(default=30, ge=1, le=100),
+) -> list[PromptAuditHistorySummary]:
+    """列出已持久化的 15 路底裤透视审计报告历史。"""
+    return _get_db(request).list_prompt_audits(limit=limit)
+
+
+@router.get("/audit-prompt/{audit_id}", response_model=PromptAuditReport)
+async def get_prompt_audit_detail(audit_id: str, request: Request) -> PromptAuditReport:
+    """获取单次 15 路底裤透视完整报告详情。"""
+    rep = _get_db(request).get_prompt_audit(audit_id)
+    if rep is None:
+        raise HTTPException(status_code=404, detail="取证报告不存在")
+    return rep
+
+
+@router.delete("/audit-prompt/{audit_id}")
+async def delete_prompt_audit(audit_id: str, request: Request) -> dict[str, bool]:
+    """删除单条 15 路底裤透视历史报告。"""
+    ok = _get_db(request).delete_prompt_audit(audit_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="取证报告不存在")
+    return {"ok": True}

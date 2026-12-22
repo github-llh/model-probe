@@ -13,6 +13,8 @@ from app.schemas import (
     MonitorGroupDashboard,
     MonitorGroupPublic,
     MonitorGroupUpdate,
+    SwitchChangelogItem,
+    SwitchChangelogPatch,
     UpstreamRule,
     UpstreamRuleUpsert,
 )
@@ -145,6 +147,8 @@ async def probe_monitor_now(
                 proxy_url=ch.proxy_url,
                 custom_headers=ch.custom_headers,
                 stream=True,
+                # 若监控组仅配置了单协议，则开启自动穿透；多协议则直接复合同源结果避免重复请求
+                deep_penetrate=(len(group.protocols) == 1),
                 channel_id=ch.id,
                 channel_name=ch.name,
                 route_label=f"monitor:{proto.value}",
@@ -155,6 +159,51 @@ async def probe_monitor_now(
         ]
     )
 
+    # 同源多协议穿透关联：当某条协议被网关改写未透传底层特征，而同轮其他协议已穿透命中一致上游时，自动补充穿透关联证据
+    from app.enums import ProbeStatus
+    from app.schemas import PenetrationProbeEvidence
+
+    direct_hits = [
+        r
+        for r in results
+        if r.status in {ProbeStatus.HEALTHY, ProbeStatus.DEGRADED, ProbeStatus.MODEL_DRIFT}
+        and r.fingerprint.inferred_provider_id != "unclassified"
+    ]
+    unique_hit_ids = {r.fingerprint.inferred_provider_id for r in direct_hits}
+    if len(unique_hit_ids) == 1 and direct_hits:
+        ref = direct_hits[0]
+        peer_names = ", ".join(r.protocol.value for r in direct_hits)
+        for res in results:
+            if (
+                res.status in {ProbeStatus.HEALTHY, ProbeStatus.DEGRADED, ProbeStatus.MODEL_DRIFT}
+                and res.fingerprint.inferred_provider_id == "unclassified"
+            ):
+                fp = res.fingerprint
+                fp.inferred_provider_id = ref.fingerprint.inferred_provider_id
+                fp.inferred_provider_name = ref.fingerprint.inferred_provider_name
+                fp.inferred_provider_color = ref.fingerprint.inferred_provider_color
+                fp.attribution_source = "cross_protocol"
+                fp.confidence = max(fp.confidence, 0.85)
+                note = f"本协议顶层 ID 被改写，经同轮 {peer_names} 协议穿透确认底层上游为 {ref.fingerprint.inferred_provider_name}"
+                fp.attribution_evidences = list(dict.fromkeys([note, *fp.attribution_evidences]))[:8]
+                fp.penetration_evidences.append(
+                    PenetrationProbeEvidence(
+                        method="cross_protocol",
+                        label=f"同源跨协议穿透 ({peer_names})",
+                        status="hit",
+                        inferred_provider_id=ref.fingerprint.inferred_provider_id,
+                        inferred_provider_name=ref.fingerprint.inferred_provider_name,
+                        inferred_provider_color=ref.fingerprint.inferred_provider_color,
+                        summary=note,
+                        extracted={
+                            "source_protocols": [r.protocol.value for r in direct_hits],
+                            "thinking_signatures": ref.fingerprint.thinking_signatures[:3],
+                            "item_ids": ref.fingerprint.item_ids[:3],
+                        },
+                    )
+                )
+                fp.verdict_summary = f"{fp.gateway_label} · 跨协议穿透确认：{fp.inferred_provider_name}"
+
     for res in results:
         db.save_probe_result(res)
         db.record_monitor_observation(group.id, res)
@@ -162,6 +211,45 @@ async def probe_monitor_now(
     dash = db.get_monitor_dashboard(group_id, hours=hours, slot_minutes=slot_minutes)
     assert dash is not None
     return dash
+
+
+@router.post("/monitors/{group_id}/recompute", response_model=MonitorGroupDashboard)
+async def recompute_monitor_history(
+    group_id: str,
+    request: Request,
+    hours: int = Query(default=24, ge=1, le=168),
+    slot_minutes: int = Query(default=10, ge=5, le=60),
+) -> MonitorGroupDashboard:
+    """按当前生效的归属规则重算该监控组全部历史观测，清理旧规则误报并重建切换日志。"""
+    db = _get_db(request)
+    stats = db.recompute_monitor_group(group_id)
+    if stats is None:
+        raise HTTPException(status_code=404, detail="监控组不存在")
+    dash = db.get_monitor_dashboard(group_id, hours=hours, slot_minutes=slot_minutes)
+    assert dash is not None
+    return dash
+
+
+@router.patch("/monitors/switches/{event_id}", response_model=SwitchChangelogItem)
+async def patch_switch_event(
+    event_id: str,
+    payload: SwitchChangelogPatch,
+    request: Request,
+) -> SwitchChangelogItem:
+    """更新单条上游切换记录的人工备注。"""
+    updated = _get_db(request).update_switch_event_note(event_id, payload.user_note)
+    if updated is None:
+        raise HTTPException(status_code=404, detail="切换记录不存在")
+    return updated
+
+
+@router.delete("/monitors/switches/{event_id}")
+async def delete_switch_event(event_id: str, request: Request) -> dict[str, bool]:
+    """删除单条误报或过期的上游切换记录。"""
+    ok = _get_db(request).delete_switch_event(event_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="切换记录不存在")
+    return {"ok": True}
 
 
 @router.get("/monitors/{group_id}/export/state")

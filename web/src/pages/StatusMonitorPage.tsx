@@ -38,6 +38,7 @@ export function StatusMonitorPage({
 }: StatusMonitorPageProps) {
   const [runningChannelId, setRunningChannelId] = useState<string | null>(null)
   const [loadingProbeId, setLoadingProbeId] = useState<string | null>(null)
+  const [alertFilter, setAlertFilter] = useState<'unacked' | 'all'>('unacked')
 
   async function handleOpenProbe(probeId: string) {
     setLoadingProbeId(probeId)
@@ -72,7 +73,19 @@ export function StatusMonitorPage({
     onRefresh()
   }
 
+  async function handleAckAllAlerts() {
+    await api.ackAllAlerts()
+    onRefresh()
+  }
+
   const unackedAlerts = alerts.filter((a) => !a.acknowledged)
+  const shownAlerts = alertFilter === 'unacked' ? unackedAlerts : alerts
+  const ALERT_TYPE_LABELS: Record<string, string> = {
+    upstream_switched: '上游切换',
+    model_drift: '模型漂移',
+    ip_changed: '跨网段 IP 变更',
+    gateway_changed: '网关类型变更',
+  }
 
   return (
     <div className="space-y-5">
@@ -81,7 +94,7 @@ export function StatusMonitorPage({
         <div>
           <h2 className="text-sm font-semibold text-slate-900">渠道健康大盘与上游变更告警</h2>
           <p className="text-xs text-slate-500">
-            点击色块或历史行可下钻完整上游链路、证书与脱敏原始报文
+            点击色块或历史行可下钻完整上游链路、证书、完整响应头与原始报文
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -103,51 +116,106 @@ export function StatusMonitorPage({
         </div>
       </div>
 
-      {/* 未确认上游突变告警 */}
-      {unackedAlerts.length > 0 && (
-        <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-4">
-          <div className="mb-2.5 flex items-center gap-2 text-xs font-semibold text-amber-950">
-            <Bell className="h-4 w-4 text-amber-600" />
-            <span>上游指纹 / 模型突变告警（{unackedAlerts.length} 条待确认）</span>
-          </div>
-          <div className="space-y-2">
-            {unackedAlerts.slice(0, 8).map((al) => (
-              <div
-                key={al.id}
-                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200/80 bg-white px-3 py-2 text-xs"
-              >
-                <div className="flex flex-wrap items-center gap-2">
-                  <AlertTriangle
-                    className={`h-3.5 w-3.5 ${
-                      al.severity === 'critical' ? 'text-rose-600' : 'text-amber-600'
-                    }`}
-                  />
-                  <span className="font-medium text-slate-900">
-                    {al.channel_name ?? '临时目标'} / <span className="font-mono">{al.model}</span>
-                  </span>
-                  <span className="text-slate-700">{al.message}</span>
-                  <span className="text-[11px] text-slate-400">{formatTimeShort(al.created_at)}</span>
-                </div>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => handleOpenProbe(al.probe_id)}
-                    className="text-indigo-600 hover:underline"
-                  >
-                    查看证据
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleAckAlert(al.id)}
-                    className="inline-flex items-center gap-1 rounded border border-slate-200 px-2 py-0.5 text-[11px] text-slate-600 hover:bg-slate-50"
-                  >
-                    <Check className="h-3 w-3" />
-                    确认
-                  </button>
-                </div>
+      {/* 上游突变告警区（支持未确认 / 全部历史切换） */}
+      {alerts.length > 0 && (
+        <div
+          className={`rounded-xl border p-4 ${
+            unackedAlerts.length > 0
+              ? 'border-amber-200 bg-amber-50/70'
+              : 'border-slate-200 bg-white'
+          }`}
+        >
+          <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 text-xs font-semibold text-amber-950">
+            <div className="flex flex-wrap items-center gap-2">
+              <Bell className={`h-4 w-4 ${unackedAlerts.length > 0 ? 'text-amber-600' : 'text-slate-400'}`} />
+              <span className={unackedAlerts.length > 0 ? 'text-amber-950' : 'text-slate-800'}>
+                上游指纹 / 模型突变告警（{unackedAlerts.length} 条待确认 / 共 {alerts.length} 条）
+              </span>
+              <div className="inline-flex rounded-lg border border-slate-200 bg-white p-0.5 text-[11px] font-medium">
+                <button
+                  type="button"
+                  onClick={() => setAlertFilter('unacked')}
+                  className={`rounded px-2 py-0.5 ${
+                    alertFilter === 'unacked' ? 'bg-slate-900 text-white' : 'text-slate-600 hover:bg-slate-50'
+                  }`}
+                >
+                  仅未确认 ({unackedAlerts.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAlertFilter('all')}
+                  className={`rounded px-2 py-0.5 ${
+                    alertFilter === 'all' ? 'bg-slate-900 text-white' : 'text-slate-600 hover:bg-slate-50'
+                  }`}
+                >
+                  全部历史 ({alerts.length})
+                </button>
               </div>
-            ))}
+            </div>
+            {unackedAlerts.length > 0 && (
+              <button
+                type="button"
+                onClick={() => void handleAckAllAlerts()}
+                className="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-white px-2.5 py-1 text-[11px] font-medium text-amber-900 hover:bg-amber-100"
+              >
+                <Check className="h-3 w-3" />
+                全部确认
+              </button>
+            )}
           </div>
+          {shownAlerts.length === 0 ? (
+            <div className="rounded-lg bg-white/80 px-3 py-2 text-xs text-slate-500">
+              所有告警均已确认，可切换到「全部历史」回看记录。
+            </div>
+          ) : (
+            <div className="space-y-2">
+              {shownAlerts.slice(0, 12).map((al) => (
+                <div
+                  key={al.id}
+                  className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs ${
+                    al.acknowledged
+                      ? 'border-slate-200 bg-slate-50/70 opacity-75'
+                      : 'border-amber-200/80 bg-white'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center gap-2">
+                    <AlertTriangle
+                      className={`h-3.5 w-3.5 ${
+                        al.severity === 'critical' ? 'text-rose-600' : 'text-amber-600'
+                      }`}
+                    />
+                    <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600">
+                      {ALERT_TYPE_LABELS[al.alert_type] ?? al.alert_type}
+                    </span>
+                    <span className="font-medium text-slate-900">
+                      {al.channel_name ?? '临时目标'} / <span className="font-mono">{al.model}</span>
+                    </span>
+                    <span className="text-slate-700">{al.message}</span>
+                    <span className="text-[11px] text-slate-400">{formatTimeShort(al.created_at)}</span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => handleOpenProbe(al.probe_id)}
+                      className="text-indigo-600 hover:underline"
+                    >
+                      查看证据
+                    </button>
+                    {!al.acknowledged && (
+                      <button
+                        type="button"
+                        onClick={() => handleAckAlert(al.id)}
+                        className="inline-flex items-center gap-1 rounded border border-slate-200 px-2 py-0.5 text-[11px] text-slate-600 hover:bg-slate-50"
+                      >
+                        <Check className="h-3 w-3" />
+                        确认
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       )}
 

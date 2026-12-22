@@ -29,6 +29,7 @@ export type CapabilityName =
   | 'vision'
   | 'reasoning'
   | 'prompt_cache'
+  | 'error_probe'
 
 export type CapabilityStatus = 'supported' | 'unsupported' | 'degraded' | 'skipped' | 'error'
 
@@ -68,6 +69,19 @@ export interface NetworkTrace {
   network_error?: string | null
 }
 
+export interface PenetrationProbeEvidence {
+  method: string
+  label: string
+  status: 'hit' | 'clue' | 'miss' | 'error'
+  http_status?: number | null
+  inferred_provider_id?: string | null
+  inferred_provider_name?: string | null
+  inferred_provider_color?: string | null
+  summary: string
+  raw_snippet: string
+  extracted: Record<string, unknown>
+}
+
 export interface UpstreamFingerprint {
   gateway_kind: string
   gateway_label: string
@@ -82,6 +96,12 @@ export interface UpstreamFingerprint {
   model_drift_reason?: string | null
   response_id?: string | null
   response_id_shape?: string | null
+  item_ids?: string[]
+  thinking_signatures?: string[]
+  usage_fields?: string[]
+  prompt_cache_key?: string | null
+  reasoning_style?: string | null
+  id_rewritten_by?: string | null
   system_fingerprint?: string | null
   service_tier?: string | null
   request_id?: string | null
@@ -89,7 +109,12 @@ export interface UpstreamFingerprint {
   inferred_provider_id: string
   inferred_provider_name: string
   inferred_provider_color: string
+  attribution_source?: string
   attribution_evidences: string[]
+  penetration_evidences?: PenetrationProbeEvidence[]
+  prompt_overhead_tokens?: number | null
+  prompt_overhead_note?: string | null
+  translation_clues?: string[]
   extra_signals: Record<string, unknown>
   verdict_summary: string
 }
@@ -238,6 +263,109 @@ export interface BatchMatrixResponse {
   results: ProbeResult[]
 }
 
+export interface PromptAuditProbeItem {
+  key: string
+  label: string
+  kind: 'quantitative' | 'extraction'
+  http_status?: number | null
+  latency_ms: number
+  prompt_tokens?: number | null
+  completion_tokens?: number | null
+  reasoning_tokens?: number | null
+  output_text: string
+  reasoning_text: string
+  extracted_prompt?: string | null
+  note: string
+  error?: string | null
+}
+
+export interface DiffComparisonRow {
+  dimension: string
+  expected: string
+  observed: string
+  status: 'match' | 'info' | 'warn' | 'danger'
+  detail: string
+}
+
+export interface CrossProtocolDiffItem {
+  protocol: ProtocolType
+  label: string
+  ok: boolean
+  http_status?: number | null
+  latency_ms: number
+  prompt_tokens?: number | null
+  response_id?: string | null
+  response_id_shape?: string | null
+  item_ids: string[]
+  thinking_signatures: string[]
+  usage_fields: string[]
+  inferred_provider_name: string
+  inferred_provider_color: string
+  error?: string | null
+}
+
+export interface DeterminismDiff {
+  identical?: boolean | null
+  similarity_ratio?: number | null
+  run1_output: string
+  run2_output: string
+  run1_id?: string | null
+  run2_id?: string | null
+  run1_fingerprint?: string | null
+  run2_fingerprint?: string | null
+  note: string
+}
+
+export interface ForensicsScoreItem {
+  key: string
+  label: string
+  score: number
+  status: 'good' | 'warn' | 'bad'
+  note: string
+}
+
+export interface PromptAuditReport {
+  id: string
+  created_at: string
+  protocol: ProtocolType
+  base_url: string
+  model: string
+  verdict: 'confirmed_injected' | 'fixed_overhead_only' | 'billing_inflation' | 'clean' | 'inconclusive'
+  verdict_label: string
+  normalcy_level?: 'normal' | 'attention' | 'warning'
+  normalcy_label?: string
+  transparency_score?: number
+  score_breakdown?: ForensicsScoreItem[]
+  upstream_nature?: string
+  upstream_nature_detail?: string
+  summary: string
+  short_prompt_tokens?: number | null
+  long_prompt_tokens?: number | null
+  with_system_prompt_tokens?: number | null
+  expected_delta_tokens: number
+  actual_delta_tokens?: number | null
+  estimated_billing_multiplier?: number | null
+  estimated_fixed_overhead_tokens?: number | null
+  system_override_behavior: 'replaced' | 'appended' | 'unchanged' | 'unknown'
+  user_system_respected?: boolean | null
+  hidden_tools_detected?: boolean | null
+  logprobs_supported?: boolean | null
+  logprobs_preview?: Record<string, unknown>[]
+  multi_turn_faithful?: boolean | null
+  guardrail_overblocking?: boolean | null
+  determinism_diff?: DeterminismDiff | null
+  cross_protocol_diffs?: CrossProtocolDiffItem[]
+  diff_rows?: DiffComparisonRow[]
+  tokenizer_sample_tokens?: number | null
+  reasoning_self_identities?: string[]
+  reasoning_mentioned_dates?: string[]
+  identity_mismatch_note?: string | null
+  extracted_system_prompts: string[]
+  reasoning_leaks: string[]
+  findings: string[]
+  probes: PromptAuditProbeItem[]
+}
+
 export interface HistorySummaryItem {
   id: string
   created_at: string
@@ -296,9 +424,12 @@ export interface UpstreamRule {
   protocols: ProtocolType[]
   response_id_patterns: string[]
   request_id_patterns: string[]
+  item_id_patterns: string[]
+  signature_patterns: string[]
   header_patterns: Record<string, string>
   host_patterns: string[]
   body_field_names: string[]
+  usage_field_names: string[]
   fingerprint_patterns: string[]
   service_tier_values: string[]
   description: string
@@ -342,6 +473,12 @@ export interface ProtocolMonitorCard {
   duration_text: string
   response_id?: string | null
   response_id_shape?: string | null
+  item_ids?: string[]
+  thinking_signatures?: string[]
+  usage_fields?: string[]
+  prompt_cache_key?: string | null
+  reasoning_style?: string | null
+  id_rewritten_by?: string | null
   system_fingerprint?: string | null
   service_tier?: string | null
   evidences: string[]
@@ -365,8 +502,20 @@ export interface SwitchChangelogItem {
   to_provider_id: string
   to_provider_name: string
   to_provider_color: string
+  from_id_shape?: string | null
+  to_id_shape?: string | null
   reason: string
+  user_note?: string
   probe_id: string
+}
+
+export interface FailureWindowItem {
+  protocol: ProtocolType
+  protocol_label: string
+  start_at: string
+  end_at: string
+  duration_minutes: number
+  fail_count: number
 }
 
 export interface TimelineSlot {
@@ -397,12 +546,14 @@ export interface LegendEntry {
 
 export interface MonitorGroupDashboard {
   group: MonitorGroupPublic
+  window_hours: number
   total_probes_24h: number
   failed_probes_24h: number
   switch_count_24h: number
   latest_probe_at?: string | null
   protocol_cards: ProtocolMonitorCard[]
   changelog: SwitchChangelogItem[]
+  failure_windows: FailureWindowItem[]
   timeline_rows: ProtocolTimelineRow[]
   legend: LegendEntry[]
   slot_minutes: number
@@ -465,6 +616,7 @@ export interface BenchmarkRunResult {
 export interface BenchmarkHistorySummary {
   id: string
   created_at: string
+  channel_id?: string | null
   channel_name?: string | null
   base_url: string
   model: string
@@ -476,15 +628,100 @@ export interface BenchmarkHistorySummary {
   avg_latency_ms: number
   providers_seen: string[]
   downgrade_signals: string[]
+  category_scores?: Record<string, number>
+}
+
+export interface LeaderboardEntry {
+  rank: number
+  channel_name: string
+  base_url: string
+  model: string
+  protocol: ProtocolType
+  best_score: number
+  avg_score: number
+  latest_score: number
+  latest_grade: string
+  avg_latency_ms: number
+  pass_rate: number
+  runs_count: number
+  latest_run_id: string
+  latest_at: string
+  providers_seen: string[]
+  downgrade_count: number
+  category_scores: Record<string, number>
+}
+
+export interface BenchmarkPkTargetPayload {
+  channel_id?: string | null
+  channel_name?: string | null
+  protocol?: ProtocolType
+  base_url?: string
+  api_key?: string
+  model: string
+  proxy_url?: string | null
+}
+
+export interface PromptAuditHistorySummary {
+  id: string
+  created_at: string
+  protocol: ProtocolType
+  base_url: string
+  model: string
+  verdict: string
+  verdict_label: string
+  normalcy_level: string
+  transparency_score: number
+  upstream_nature: string
+  estimated_fixed_overhead_tokens?: number | null
+  estimated_billing_multiplier?: number | null
+  identity_mismatch: boolean
+}
+
+export interface CustomBenchmarkCase {
+  id: string
+  pack_id: string
+  pack_name: string
+  category: string
+  category_label: string
+  title: string
+  prompt: string
+  expected_summary: string
+  check_mode: 'contains_all' | 'contains_any' | 'regex' | 'json_keys' | 'exact'
+  expected_tokens: string[]
+  forbidden_tokens: string[]
+  regex_pattern?: string | null
+  max_tokens: number
+  enabled: boolean
+  source_tag: string
+  updated_at: string
+}
+
+export type CustomBenchmarkCaseCreate = Omit<CustomBenchmarkCase, 'id' | 'updated_at'>
+
+export interface BenchmarkBankInfo {
+  builtin_version: string
+  builtin_updated_at: string
+  categories: { id: string; label: string; group: string; desc: string }[]
+  custom_cases_count: number
+  enabled_custom_cases_count: number
+  custom_cases: CustomBenchmarkCase[]
 }
 
 export const BENCHMARK_CATEGORY_OPTIONS = [
-  { id: 'math_logic', label: '数学与逻辑推理', desc: '小数比较、动态算术与高频字母计数' },
-  { id: 'instruction', label: '严格指令遵循', desc: '多约束裸 JSON 与禁词格式校验' },
-  { id: 'coding', label: '代码追踪与除错', desc: 'Python 隐蔽陷阱追踪与二分死循环诊断' },
-  { id: 'hallucination', label: '抗幻觉与忠实度', desc: '资料提取与未知问题拒绝编造' },
-  { id: 'needle', label: '长上下文大海捞针', desc: '动态验证码检测中转截断上下文' },
-  { id: 'consistency', label: '链式推理与稳定性', desc: '多步唯一解逻辑排座推理' },
+  { id: 'math_logic', label: '数学与逻辑 (LiveBench)', group: '通用基准', desc: '小数比较、动态算术与高频字母计数' },
+  { id: 'simple_bench', label: '常识陷阱 (SimpleBench)', group: '通用基准', desc: '反直觉时空与并行逻辑陷阱，防死记硬背' },
+  { id: 'instruction', label: '严格指令 (IFEval)', group: '通用基准', desc: '多约束裸 JSON 与禁词格式校验' },
+  { id: 'coding', label: '代码除错 (SWE)', group: '通用基准', desc: 'Python 隐蔽陷阱追踪与二分死循环诊断' },
+  { id: 'hallucination', label: '抗幻觉忠实度', group: '通用基准', desc: '资料提取与未知问题拒绝编造' },
+  { id: 'needle', label: '双针捞针 (RULER)', group: '通用基准', desc: '25%+72% 双深度验证码检测截断上下文' },
+  { id: 'consistency', label: '多步链式推理', group: '通用基准', desc: '多步唯一解逻辑排座推理' },
+  { id: 'frontier_reasoning', label: '前沿硬核推理 (GPQA/AIME)', group: '前沿高难', desc: '动态大指数模运算与四人真假话唯一解高阶逻辑' },
+  { id: 'agent_tool_use', label: 'Agent 工具规划 (BFCL)', group: '前沿高难', desc: '多步工具编排、参数单位换算与防误调工具' },
+  { id: 'code_refactor', label: '高阶并发与架构 (SWE+)', group: '前沿高难', desc: 'asyncio 阻塞、缓存击穿竞态与 OOM 风险诊断' },
+  { id: 'domain_fin_legal', label: '领域·金融与法务', group: '特定领域', desc: '动态毛利率计算与合同风险条款合规提取' },
+  { id: 'domain_sql_data', label: '领域·SQL 数据分析', group: '特定领域', desc: '窗口函数排名与分区聚合查询' },
+  { id: 'domain_sec_ops', label: '领域·安全运维排障', group: '特定领域', desc: 'K8s OOMKilled 137 排障与修复动作' },
+  { id: 'domain_zh_nuance', label: '领域·中文逻辑消歧', group: '特定领域', desc: '中文多重否定精确逻辑判定' },
 ] as const
 
 export const PROTOCOL_OPTIONS: { value: ProtocolType; label: string; hint: string }[] = [
@@ -500,6 +737,7 @@ export const EXTRA_CAPABILITY_OPTIONS: { value: CapabilityName; label: string; d
   { value: 'vision', label: '多模态 Vision', desc: '发送 1×1 PNG 验证识图' },
   { value: 'reasoning', label: 'Reasoning / 思考', desc: '思考内容与推理 Token' },
   { value: 'prompt_cache', label: 'Prompt Caching', desc: '二次长前缀缓存命中' },
+  { value: 'error_probe', label: '错误体穿透探针', desc: '发送非法参数触发 400 观察上游错误格式与厂商线索' },
 ]
 
 export const STATUS_META: Record<

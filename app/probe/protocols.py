@@ -49,6 +49,11 @@ class ParsedChunk:
     completion_tokens: int | None = None
     reasoning_tokens: int | None = None
     cached_tokens: int | None = None
+    item_ids: list[str] = field(default_factory=list)
+    thinking_signatures: list[str] = field(default_factory=list)
+    usage_fields: list[str] = field(default_factory=list)
+    prompt_cache_key: str | None = None
+    reasoning_style: str | None = None
     extra_fields: dict[str, Any] = field(default_factory=dict)
     is_done: bool = False
 
@@ -70,6 +75,11 @@ class ParsedResponse:
     completion_tokens: int | None = None
     reasoning_tokens: int | None = None
     cached_tokens: int | None = None
+    item_ids: list[str] = field(default_factory=list)
+    thinking_signatures: list[str] = field(default_factory=list)
+    usage_fields: list[str] = field(default_factory=list)
+    prompt_cache_key: str | None = None
+    reasoning_style: str | None = None
     extra_fields: dict[str, Any] = field(default_factory=dict)
 
 
@@ -162,7 +172,7 @@ def build_probe_request(
     *,
     stream: bool = True,
     prompt: str = "Reply with exactly: PONG",
-    max_tokens: int = 24,
+    max_tokens: int = 96,
     custom_headers: dict[str, str] | None = None,
     mode: str = "basic",
 ) -> BuiltRequest:
@@ -256,6 +266,10 @@ def build_probe_request(
                 {"role": "user", "content": "Reply with PONG only."},
             ]
             body["max_tokens"] = 16
+        elif mode == "error_probe":
+            body["stream"] = False
+            body["temperature"] = 999.0
+            body["max_tokens"] = 8
         return BuiltRequest(method="POST", url=url, headers=headers, json_body=body)
 
     if protocol == ProtocolType.OPENAI_RESPONSES:
@@ -314,6 +328,10 @@ def build_probe_request(
             body["stream"] = False
             body["input"] = "Compute 17 * 19 and return only the number."
             body["max_output_tokens"] = 128
+        elif mode == "error_probe":
+            body["stream"] = False
+            body["temperature"] = 999.0
+            body["max_output_tokens"] = 16
         return BuiltRequest(method="POST", url=url, headers=headers, json_body=body)
 
     if protocol == ProtocolType.ANTHROPIC_MESSAGES:
@@ -374,6 +392,10 @@ def build_probe_request(
                 {"type": "text", "text": repeated_context, "cache_control": {"type": "ephemeral"}}
             ]
             body["messages"] = [{"role": "user", "content": "Reply PONG only."}]
+        elif mode == "error_probe":
+            body["stream"] = False
+            body["temperature"] = 999.0
+            body["max_tokens"] = 8
         return BuiltRequest(method="POST", url=url, headers=headers, json_body=body)
 
     # GEMINI_NATIVE
@@ -419,8 +441,23 @@ def build_probe_request(
     elif mode == "reasoning":
         body["contents"] = [{"role": "user", "parts": [{"text": "Compute 17 * 19 and return only the number."}]}]
         body["generationConfig"]["maxOutputTokens"] = 128
+    elif mode == "error_probe":
+        body["generationConfig"]["temperature"] = 999.0
+        body["generationConfig"]["maxOutputTokens"] = 8
 
     return BuiltRequest(method="POST", url=url, headers=headers, json_body=body)
+
+
+def _collect_usage_keys(usage: Any) -> list[str]:
+    if not isinstance(usage, dict):
+        return []
+    keys: list[str] = []
+    for k, v in usage.items():
+        keys.append(str(k))
+        if isinstance(v, dict):
+            for sk in v.keys():
+                keys.append(f"{k}.{sk}")
+    return keys
 
 
 def _extract_openai_usage(usage: dict[str, Any] | None) -> tuple[int | None, int | None, int | None, int | None]:
@@ -438,6 +475,8 @@ def _extract_openai_usage(usage: dict[str, Any] | None) -> tuple[int | None, int
     prompt_details = usage.get("prompt_tokens_details") or usage.get("input_tokens_details")
     if isinstance(prompt_details, dict) and prompt_details.get("cached_tokens") is not None:
         cached_tokens = int(prompt_details["cached_tokens"])
+    elif usage.get("prompt_cache_hit_tokens") is not None:
+        cached_tokens = int(usage["prompt_cache_hit_tokens"])
 
     return (
         int(prompt_tokens) if prompt_tokens is not None else None,
@@ -469,6 +508,7 @@ def parse_non_stream_response(protocol: ProtocolType, payload: dict[str, Any]) -
         result.response_model = payload.get("model")
         result.system_fingerprint = payload.get("system_fingerprint")
         result.service_tier = payload.get("service_tier")
+        result.usage_fields = _collect_usage_keys(payload.get("usage"))
         p_tok, c_tok, r_tok, cache_tok = _extract_openai_usage(payload.get("usage"))
         result.prompt_tokens = p_tok
         result.completion_tokens = c_tok
@@ -487,6 +527,14 @@ def parse_non_stream_response(protocol: ProtocolType, payload: dict[str, Any]) -
                 result.output_text = "".join(
                     str(part.get("text", "")) for part in content if isinstance(part, dict)
                 )
+            has_rc = isinstance(msg.get("reasoning_content"), str)
+            has_r = isinstance(msg.get("reasoning"), str)
+            if has_rc and has_r:
+                result.reasoning_style = "reasoning+reasoning_content"
+            elif has_rc:
+                result.reasoning_style = "reasoning_content"
+            elif has_r:
+                result.reasoning_style = "reasoning"
             reasoning = msg.get("reasoning_content") or msg.get("reasoning")
             if isinstance(reasoning, str):
                 result.reasoning_text = reasoning
@@ -499,7 +547,9 @@ def parse_non_stream_response(protocol: ProtocolType, payload: dict[str, Any]) -
         result.response_object = payload.get("object")
         result.response_model = payload.get("model")
         result.service_tier = payload.get("service_tier")
+        result.prompt_cache_key = str(payload["prompt_cache_key"]) if payload.get("prompt_cache_key") else None
         result.finish_reason = payload.get("status")
+        result.usage_fields = _collect_usage_keys(payload.get("usage"))
         p_tok, c_tok, r_tok, cache_tok = _extract_openai_usage(payload.get("usage"))
         result.prompt_tokens = p_tok
         result.completion_tokens = c_tok
@@ -511,11 +561,19 @@ def parse_non_stream_response(protocol: ProtocolType, payload: dict[str, Any]) -
         for item in payload.get("output") or []:
             if not isinstance(item, dict):
                 continue
+            if item.get("id"):
+                result.item_ids.append(str(item["id"]))
+            if item.get("encrypted_content"):
+                result.thinking_signatures.append(str(item["encrypted_content"]))
             item_type = item.get("type")
             if item_type == "function_call":
                 result.tool_calls.append(item)
             elif item_type == "reasoning":
+                result.reasoning_style = "responses_reasoning"
                 for s in item.get("summary") or []:
+                    if isinstance(s, dict) and s.get("text"):
+                        result.reasoning_text += str(s["text"])
+                for s in item.get("content") or []:
                     if isinstance(s, dict) and s.get("text"):
                         result.reasoning_text += str(s["text"])
             elif item_type == "message":
@@ -531,6 +589,7 @@ def parse_non_stream_response(protocol: ProtocolType, payload: dict[str, Any]) -
         result.service_tier = payload.get("service_tier")
         result.finish_reason = payload.get("stop_reason")
         usage = payload.get("usage")
+        result.usage_fields = _collect_usage_keys(usage)
         if isinstance(usage, dict):
             if usage.get("input_tokens") is not None:
                 result.prompt_tokens = int(usage["input_tokens"])
@@ -547,7 +606,10 @@ def parse_non_stream_response(protocol: ProtocolType, payload: dict[str, Any]) -
             if b_type == "text":
                 result.output_text += str(block.get("text", ""))
             elif b_type == "thinking":
+                result.reasoning_style = "anthropic_thinking"
                 result.reasoning_text += str(block.get("thinking", ""))
+                if block.get("signature"):
+                    result.thinking_signatures.append(str(block["signature"]))
             elif b_type == "tool_use":
                 result.tool_calls.append(block)
         return result
@@ -555,6 +617,7 @@ def parse_non_stream_response(protocol: ProtocolType, payload: dict[str, Any]) -
     # GEMINI_NATIVE
     result.response_id = str(payload["responseId"]) if payload.get("responseId") else None
     result.response_model = payload.get("modelVersion")
+    result.usage_fields = _collect_usage_keys(payload.get("usageMetadata"))
     usage = payload.get("usageMetadata")
     if isinstance(usage, dict):
         if usage.get("promptTokenCount") is not None:
@@ -606,6 +669,9 @@ def parse_sse_data(protocol: ProtocolType, raw_data: str) -> ParsedChunk | None:
         chunk.response_model = payload.get("model")
         chunk.system_fingerprint = payload.get("system_fingerprint")
         chunk.service_tier = payload.get("service_tier")
+        chunk.usage_fields = _collect_usage_keys(payload.get("usage"))
+        if payload.get("created") == 0:
+            chunk.extra_fields["created_zero_chunk"] = True
         p_tok, c_tok, r_tok, cache_tok = _extract_openai_usage(payload.get("usage"))
         chunk.prompt_tokens = p_tok
         chunk.completion_tokens = c_tok
@@ -619,6 +685,14 @@ def parse_sse_data(protocol: ProtocolType, raw_data: str) -> ParsedChunk | None:
             delta = first.get("delta") or {}
             if isinstance(delta.get("content"), str):
                 chunk.content_delta = delta["content"]
+            has_rc = isinstance(delta.get("reasoning_content"), str)
+            has_r = isinstance(delta.get("reasoning"), str)
+            if has_rc and has_r:
+                chunk.reasoning_style = "reasoning+reasoning_content"
+            elif has_rc:
+                chunk.reasoning_style = "reasoning_content"
+            elif has_r:
+                chunk.reasoning_style = "reasoning"
             reasoning = delta.get("reasoning_content") or delta.get("reasoning")
             if isinstance(reasoning, str):
                 chunk.reasoning_delta = reasoning
@@ -630,24 +704,49 @@ def parse_sse_data(protocol: ProtocolType, raw_data: str) -> ParsedChunk | None:
         event_type = str(payload.get("type", ""))
         if payload.get("response_id"):
             chunk.response_id = str(payload["response_id"])
+        if payload.get("item_id"):
+            chunk.item_ids.append(str(payload["item_id"]))
+        item_obj = payload.get("item")
+        if isinstance(item_obj, dict):
+            if item_obj.get("id"):
+                chunk.item_ids.append(str(item_obj["id"]))
+            if item_obj.get("encrypted_content"):
+                chunk.thinking_signatures.append(str(item_obj["encrypted_content"]))
+            if item_obj.get("type") == "reasoning":
+                chunk.reasoning_style = "responses_reasoning"
+
         if event_type == "response.output_text.delta":
             chunk.content_delta = str(payload.get("delta", ""))
-        elif event_type in {"response.reasoning_summary_text.delta", "response.reasoning.delta"}:
+        elif event_type in {
+            "response.reasoning_text.delta",
+            "response.reasoning_summary_text.delta",
+            "response.reasoning.delta",
+        }:
             chunk.reasoning_delta = str(payload.get("delta", ""))
+            chunk.reasoning_style = "responses_reasoning"
         elif event_type in {"response.created", "response.in_progress", "response.completed"}:
             resp_obj = payload.get("response") or {}
             if isinstance(resp_obj, dict):
                 if resp_obj.get("id"):
                     chunk.response_id = str(resp_obj["id"])
+                if resp_obj.get("prompt_cache_key"):
+                    chunk.prompt_cache_key = str(resp_obj["prompt_cache_key"])
                 chunk.response_model = resp_obj.get("model")
                 chunk.service_tier = resp_obj.get("service_tier")
                 chunk.finish_reason = resp_obj.get("status")
                 chunk.extra_fields.update(_pick_extra_fields(resp_obj))
+                chunk.usage_fields = _collect_usage_keys(resp_obj.get("usage"))
                 p_tok, c_tok, r_tok, cache_tok = _extract_openai_usage(resp_obj.get("usage"))
                 chunk.prompt_tokens = p_tok
                 chunk.completion_tokens = c_tok
                 chunk.reasoning_tokens = r_tok
                 chunk.cached_tokens = cache_tok
+                for out_item in resp_obj.get("output") or []:
+                    if isinstance(out_item, dict):
+                        if out_item.get("id"):
+                            chunk.item_ids.append(str(out_item["id"]))
+                        if out_item.get("encrypted_content"):
+                            chunk.thinking_signatures.append(str(out_item["encrypted_content"]))
                 if event_type == "response.completed":
                     chunk.is_done = True
         return chunk
@@ -663,6 +762,7 @@ def parse_sse_data(protocol: ProtocolType, raw_data: str) -> ParsedChunk | None:
                 chunk.service_tier = msg.get("service_tier")
                 chunk.extra_fields.update(_pick_extra_fields(msg))
                 usage = msg.get("usage") or {}
+                chunk.usage_fields = _collect_usage_keys(usage)
                 if isinstance(usage, dict):
                     if usage.get("input_tokens") is not None:
                         chunk.prompt_tokens = int(usage["input_tokens"])
@@ -670,6 +770,12 @@ def parse_sse_data(protocol: ProtocolType, raw_data: str) -> ParsedChunk | None:
                         chunk.cached_tokens = int(usage["cache_read_input_tokens"])
                     if usage.get("service_tier"):
                         chunk.service_tier = str(usage["service_tier"])
+        elif event_type == "content_block_start":
+            cb = payload.get("content_block") or {}
+            if isinstance(cb, dict) and cb.get("type") == "thinking":
+                chunk.reasoning_style = "anthropic_thinking"
+                if cb.get("signature"):
+                    chunk.thinking_signatures.append(str(cb["signature"]))
         elif event_type == "content_block_delta":
             delta = payload.get("delta") or {}
             if isinstance(delta, dict):
@@ -677,6 +783,9 @@ def parse_sse_data(protocol: ProtocolType, raw_data: str) -> ParsedChunk | None:
                     chunk.content_delta = str(delta.get("text", ""))
                 elif delta.get("type") == "thinking_delta":
                     chunk.reasoning_delta = str(delta.get("thinking", ""))
+                    chunk.reasoning_style = "anthropic_thinking"
+                elif delta.get("type") == "signature_delta" and delta.get("signature"):
+                    chunk.thinking_signatures.append(str(delta["signature"]))
                 elif delta.get("type") == "input_json_delta":
                     chunk.tool_call_detected = True
         elif event_type == "message_delta":
@@ -684,8 +793,14 @@ def parse_sse_data(protocol: ProtocolType, raw_data: str) -> ParsedChunk | None:
             if isinstance(delta, dict):
                 chunk.finish_reason = delta.get("stop_reason")
             usage = payload.get("usage") or {}
-            if isinstance(usage, dict) and usage.get("output_tokens") is not None:
-                chunk.completion_tokens = int(usage["output_tokens"])
+            chunk.usage_fields = _collect_usage_keys(usage)
+            if isinstance(usage, dict):
+                if usage.get("input_tokens") is not None:
+                    chunk.prompt_tokens = int(usage["input_tokens"])
+                if usage.get("output_tokens") is not None:
+                    chunk.completion_tokens = int(usage["output_tokens"])
+                if usage.get("cache_read_input_tokens") is not None:
+                    chunk.cached_tokens = int(usage["cache_read_input_tokens"])
         elif event_type == "message_stop":
             chunk.is_done = True
         return chunk
@@ -693,6 +808,7 @@ def parse_sse_data(protocol: ProtocolType, raw_data: str) -> ParsedChunk | None:
     # GEMINI_NATIVE
     chunk.response_id = str(payload["responseId"]) if payload.get("responseId") else None
     chunk.response_model = payload.get("modelVersion")
+    chunk.usage_fields = _collect_usage_keys(payload.get("usageMetadata"))
     usage = payload.get("usageMetadata")
     if isinstance(usage, dict):
         if usage.get("promptTokenCount") is not None:

@@ -25,6 +25,10 @@ from app.enums import (
 from app.probe.capabilities import CAPABILITY_LABELS, run_capability_probe
 from app.probe.fingerprint import analyze_upstream_fingerprint, classify_probe_status
 from app.probe.network import trace_network
+from app.probe.penetrate import (
+    audit_prompt_overhead_and_translation,
+    run_deep_upstream_penetration,
+)
 from app.probe.protocols import (
     build_models_list_request,
     build_probe_request,
@@ -156,6 +160,7 @@ async def run_single_probe(
     custom_headers: dict[str, str] | None = None,
     timeout_sec: float = 25.0,
     stream: bool = True,
+    deep_penetrate: bool = False,
     capabilities: list[CapabilityName] | None = None,
     channel_id: str | None = None,
     channel_name: str | None = None,
@@ -211,7 +216,7 @@ async def run_single_probe(
         request_method=built.method,
         request_url=sanitize_url(built.url),
         request_headers=sanitize_headers(built.headers),
-        request_body_preview=json.dumps(built.json_body, ensure_ascii=False)[:1500]
+        request_body_preview=json.dumps(built.json_body, ensure_ascii=False, indent=2)[:8000]
         if built.json_body is not None
         else "",
     )
@@ -224,6 +229,11 @@ async def run_single_probe(
     response_model: str | None = None
     system_fingerprint: str | None = None
     service_tier: str | None = None
+    item_ids: list[str] = []
+    thinking_signatures: list[str] = []
+    usage_fields: list[str] = []
+    prompt_cache_key: str | None = None
+    reasoning_style: str | None = None
     extra_fields: dict[str, Any] = {}
     finish_reason: str | None = None
     error_body = ""
@@ -248,7 +258,8 @@ async def run_single_probe(
                     http_status = resp.status_code
                     raw.response_status = http_status
                     response_headers = dict(resp.headers)
-                    raw.response_headers = sanitize_headers(response_headers)
+                    # 上游响应头完整原样保留，不做脱敏隐藏，便于核查所有指纹头
+                    raw.response_headers = dict(response_headers)
                     network.http_version = resp.http_version
                     network.final_url = sanitize_url(str(resp.url))
                     network.final_host = urlsplit(str(resp.url)).hostname
@@ -266,12 +277,12 @@ async def run_single_probe(
                     if http_status >= 400:
                         body_bytes = await resp.aread()
                         error_body = body_bytes.decode("utf-8", errors="replace")
-                        raw.response_body_preview = error_body[:2500]
+                        raw.response_body_preview = error_body[:65536]
                     elif "application/json" in content_type and "text/event-stream" not in content_type:
                         # 上游无视 stream=True 直接返回了完整 JSON（典型假流式/不兼容流式）
                         body_bytes = await resp.aread()
                         body_text = body_bytes.decode("utf-8", errors="replace")
-                        raw.response_body_preview = body_text[:2500]
+                        raw.response_body_preview = body_text[:65536]
                         metrics.suspected_fake_stream = True
                         metrics.fake_stream_reason = "请求了 SSE 流式，但上游返回了非流式 application/json"
                         try:
@@ -284,6 +295,13 @@ async def run_single_probe(
                                 response_model = parsed.response_model
                                 system_fingerprint = parsed.system_fingerprint
                                 service_tier = parsed.service_tier
+                                item_ids.extend(parsed.item_ids)
+                                thinking_signatures.extend(parsed.thinking_signatures)
+                                usage_fields.extend(parsed.usage_fields)
+                                if parsed.prompt_cache_key:
+                                    prompt_cache_key = parsed.prompt_cache_key
+                                if parsed.reasoning_style:
+                                    reasoning_style = parsed.reasoning_style
                                 extra_fields.update(parsed.extra_fields)
                                 finish_reason = parsed.finish_reason
                                 metrics.prompt_tokens = parsed.prompt_tokens
@@ -303,7 +321,7 @@ async def run_single_probe(
                         idx = 0
                         async for line in resp.aiter_lines():
                             now_ms = round((time.perf_counter() - req_start) * 1000.0, 2)
-                            if len(raw_lines) < 40:
+                            if len(raw_lines) < 500:
                                 raw_lines.append(line)
                             if not line.startswith("data:"):
                                 continue
@@ -322,6 +340,16 @@ async def run_single_probe(
                                 system_fingerprint = parsed_chunk.system_fingerprint
                             if parsed_chunk.service_tier and not service_tier:
                                 service_tier = parsed_chunk.service_tier
+                            if parsed_chunk.item_ids:
+                                item_ids.extend(parsed_chunk.item_ids)
+                            if parsed_chunk.thinking_signatures:
+                                thinking_signatures.extend(parsed_chunk.thinking_signatures)
+                            if parsed_chunk.usage_fields:
+                                usage_fields.extend(parsed_chunk.usage_fields)
+                            if parsed_chunk.prompt_cache_key and not prompt_cache_key:
+                                prompt_cache_key = parsed_chunk.prompt_cache_key
+                            if parsed_chunk.reasoning_style and not reasoning_style:
+                                reasoning_style = parsed_chunk.reasoning_style
                             if parsed_chunk.extra_fields:
                                 extra_fields.update(parsed_chunk.extra_fields)
                             if parsed_chunk.finish_reason:
@@ -370,7 +398,7 @@ async def run_single_probe(
                                 )
 
                         metrics.chunk_count = non_empty_chunks
-                        raw.response_body_preview = "\n".join(raw_lines)[:2500]
+                        raw.response_body_preview = "\n".join(raw_lines)[:65536]
                         if len(chunk_times) >= 2:
                             gaps = [
                                 round(chunk_times[i] - chunk_times[i - 1], 2)
@@ -400,7 +428,7 @@ async def run_single_probe(
                 http_status = resp.status_code
                 raw.response_status = http_status
                 response_headers = dict(resp.headers)
-                raw.response_headers = sanitize_headers(response_headers)
+                raw.response_headers = dict(response_headers)
                 network.http_version = resp.http_version
                 network.final_url = sanitize_url(str(resp.url))
                 network.final_host = urlsplit(str(resp.url)).hostname
@@ -414,7 +442,7 @@ async def run_single_probe(
                     for h in resp.history
                 ]
                 body_text = resp.text
-                raw.response_body_preview = body_text[:2500]
+                raw.response_body_preview = body_text[:65536]
                 if http_status >= 400:
                     error_body = body_text
                 else:
@@ -428,6 +456,13 @@ async def run_single_probe(
                             response_model = parsed.response_model
                             system_fingerprint = parsed.system_fingerprint
                             service_tier = parsed.service_tier
+                            item_ids.extend(parsed.item_ids)
+                            thinking_signatures.extend(parsed.thinking_signatures)
+                            usage_fields.extend(parsed.usage_fields)
+                            if parsed.prompt_cache_key:
+                                prompt_cache_key = parsed.prompt_cache_key
+                            if parsed.reasoning_style:
+                                reasoning_style = parsed.reasoning_style
                             extra_fields.update(parsed.extra_fields)
                             finish_reason = parsed.finish_reason
                             metrics.prompt_tokens = parsed.prompt_tokens
@@ -486,6 +521,11 @@ async def run_single_probe(
             protocol=protocol,
             extra_fields=extra_fields,
             upstream_rules=upstream_rules,
+            item_ids=item_ids,
+            thinking_signatures=thinking_signatures,
+            usage_fields=usage_fields,
+            prompt_cache_key=prompt_cache_key,
+            reasoning_style=reasoning_style,
         )
 
         status, status_reason = classify_probe_status(
@@ -499,6 +539,37 @@ async def run_single_probe(
             fingerprint=fingerprint,
             metrics=metrics,
         )
+
+        # 阶段 3.5：隐藏 Prompt 注入审计（0 开销）+ 被网关改写遮蔽时的四路深度上游穿透
+        if status in {ProbeStatus.HEALTHY, ProbeStatus.DEGRADED, ProbeStatus.MODEL_DRIFT}:
+            if deep_penetrate and fingerprint.inferred_provider_id == "unclassified":
+                await emit(
+                    "penetrate",
+                    {"message": "顶层特征被网关改写，正在自动执行四路深度上游穿透（非流式/错误体/跨协议签名）"},
+                )
+                await run_deep_upstream_penetration(
+                    client,
+                    protocol=protocol,
+                    base_url=normalized_base,
+                    api_key=api_key,
+                    model=model,
+                    custom_headers=custom_headers,
+                    stream=stream,
+                    network=network,
+                    fingerprint=fingerprint,
+                    metrics=metrics,
+                    upstream_rules=upstream_rules,
+                )
+            else:
+                overhead, overhead_note, trans_clues, audit_ev = audit_prompt_overhead_and_translation(
+                    fingerprint=fingerprint,
+                    metrics=metrics,
+                )
+                fingerprint.prompt_overhead_tokens = overhead
+                fingerprint.prompt_overhead_note = overhead_note
+                fingerprint.translation_clues = trans_clues
+                if audit_ev is not None:
+                    fingerprint.penetration_evidences.append(audit_ev)
 
         # 阶段 4：构建基础能力结论 + 执行勾选的高阶能力探针
         cap_results: list[CapabilityResult] = [
@@ -608,6 +679,7 @@ async def run_proxy_compare(
     custom_headers: dict[str, str] | None = None,
     timeout_sec: float = 25.0,
     stream: bool = True,
+    deep_penetrate: bool = False,
     capabilities: list[CapabilityName] | None = None,
     channel_id: str | None = None,
     channel_name: str | None = None,
@@ -748,6 +820,7 @@ async def run_batch_matrix(
     concurrency: int = 4,
     timeout_sec: float = 25.0,
     stream: bool = True,
+    deep_penetrate: bool = False,
     capabilities: list[CapabilityName] | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
     upstream_rules: list[UpstreamRule] | None = None,

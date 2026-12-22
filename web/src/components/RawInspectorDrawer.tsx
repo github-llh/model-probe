@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { Code2, X } from 'lucide-react'
+import { Check, Code2, Copy, X } from 'lucide-react'
 import { StatusBadge } from '@/components/StatusBadge'
 import { UpstreamTraceBar } from '@/components/UpstreamTraceBar'
 import { LatencyWaterfall } from '@/components/LatencyWaterfall'
@@ -17,8 +17,16 @@ type TabKey = 'overview' | 'headers' | 'body' | 'sse'
 /** 探测详情与脱敏原始报文抽屉，方便排障查看完整 Headers、Body 与 SSE 分片时间线。 */
 export function RawInspectorDrawer({ result, onClose }: RawInspectorDrawerProps) {
   const [tab, setTab] = useState<TabKey>('overview')
+  const [copied, setCopied] = useState(false)
 
   if (!result) return null
+
+  async function handleCopyRaw() {
+    if (!result) return
+    await navigator.clipboard.writeText(result.raw.response_body_preview || '')
+    setCopied(true)
+    setTimeout(() => setCopied(false), 1500)
+  }
 
   return (
     <div className="fixed inset-0 z-50 flex justify-end bg-slate-900/40 backdrop-blur-[1px]">
@@ -58,8 +66,8 @@ export function RawInspectorDrawer({ result, onClose }: RawInspectorDrawerProps)
           {(
             [
               ['overview', '链路与性能总览'],
-              ['headers', '请求/响应头（已脱敏）'],
-              ['body', '原始报文与输出'],
+              ['headers', '请求与完整响应头'],
+              ['body', '完整原始报文与输出'],
               ['sse', `SSE 分片时间线 (${result.raw.sse_timeline.length})`],
             ] as const
           ).map(([key, label]) => (
@@ -164,8 +172,20 @@ export function RawInspectorDrawer({ result, onClose }: RawInspectorDrawerProps)
                 </pre>
               </div>
               <div className="rounded-xl border border-slate-200 bg-white p-4">
-                <h4 className="mb-2 text-xs font-semibold text-slate-900">Raw Response Preview</h4>
-                <pre className="max-h-72 overflow-auto whitespace-pre-wrap rounded-lg bg-slate-50 p-3 font-mono text-[11px] text-slate-700">
+                <div className="mb-2 flex items-center justify-between">
+                  <h4 className="text-xs font-semibold text-slate-900">
+                    完整原始响应报文（未截断原文，{result.raw.response_body_preview.length} 字符）
+                  </h4>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyRaw()}
+                    className="inline-flex items-center gap-1 rounded border border-slate-200 px-2 py-0.5 text-[11px] text-slate-600 hover:bg-slate-50"
+                  >
+                    {copied ? <Check className="h-3 w-3 text-emerald-600" /> : <Copy className="h-3 w-3" />}
+                    {copied ? '已复制' : '复制原文'}
+                  </button>
+                </div>
+                <pre className="max-h-[420px] overflow-auto whitespace-pre-wrap break-all rounded-lg bg-slate-50 p-3 font-mono text-[11px] text-slate-700">
                   {result.raw.response_body_preview || '—'}
                 </pre>
               </div>

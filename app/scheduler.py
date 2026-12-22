@@ -74,6 +74,7 @@ class MonitorScheduler:
                             proxy_url=ch.proxy_url,
                             custom_headers=ch.custom_headers,
                             stream=True,
+                            deep_penetrate=(len(grp.protocols) == 1),
                             channel_id=ch.id,
                             channel_name=ch.name,
                             route_label=f"monitor:{proto.value}",
@@ -82,6 +83,41 @@ class MonitorScheduler:
                         for proto in grp.protocols
                     ]
                 )
+                from app.enums import ProbeStatus
+                from app.schemas import PenetrationProbeEvidence
+
+                direct_hits = [
+                    r
+                    for r in results
+                    if r.status in {ProbeStatus.HEALTHY, ProbeStatus.DEGRADED, ProbeStatus.MODEL_DRIFT}
+                    and r.fingerprint.inferred_provider_id != "unclassified"
+                ]
+                if len({r.fingerprint.inferred_provider_id for r in direct_hits}) == 1 and direct_hits:
+                    ref = direct_hits[0]
+                    peer_names = ", ".join(r.protocol.value for r in direct_hits)
+                    for res in results:
+                        if (
+                            res.status in {ProbeStatus.HEALTHY, ProbeStatus.DEGRADED, ProbeStatus.MODEL_DRIFT}
+                            and res.fingerprint.inferred_provider_id == "unclassified"
+                        ):
+                            fp = res.fingerprint
+                            fp.inferred_provider_id = ref.fingerprint.inferred_provider_id
+                            fp.inferred_provider_name = ref.fingerprint.inferred_provider_name
+                            fp.inferred_provider_color = ref.fingerprint.inferred_provider_color
+                            fp.attribution_source = "cross_protocol"
+                            note = f"本协议顶层 ID 被改写，经同轮 {peer_names} 协议穿透确认底层上游为 {ref.fingerprint.inferred_provider_name}"
+                            fp.attribution_evidences = list(dict.fromkeys([note, *fp.attribution_evidences]))[:8]
+                            fp.penetration_evidences.append(
+                                PenetrationProbeEvidence(
+                                    method="cross_protocol",
+                                    label=f"同源跨协议穿透 ({peer_names})",
+                                    status="hit",
+                                    inferred_provider_id=ref.fingerprint.inferred_provider_id,
+                                    inferred_provider_name=ref.fingerprint.inferred_provider_name,
+                                    inferred_provider_color=ref.fingerprint.inferred_provider_color,
+                                    summary=note,
+                                )
+                            )
                 for res in results:
                     self._db.save_probe_result(res)
                     self._db.record_monitor_observation(grp.id, res)

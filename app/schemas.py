@@ -53,6 +53,21 @@ class NetworkTrace(BaseModel):
     network_error: str | None = None
 
 
+class PenetrationProbeEvidence(BaseModel):
+    """单路深度上游穿透探针的原始取证结果。"""
+
+    method: str  # non_stream / cross_protocol / error_envelope / prompt_overhead
+    label: str
+    status: str  # hit / clue / miss / error
+    http_status: int | None = None
+    inferred_provider_id: str | None = None
+    inferred_provider_name: str | None = None
+    inferred_provider_color: str | None = None
+    summary: str
+    raw_snippet: str = ""
+    extracted: dict[str, Any] = Field(default_factory=dict)
+
+
 class UpstreamFingerprint(BaseModel):
     """上游网关、云托管与模型一致性指纹研判。"""
 
@@ -69,6 +84,12 @@ class UpstreamFingerprint(BaseModel):
     model_drift_reason: str | None = None
     response_id: str | None = None
     response_id_shape: str | None = None
+    item_ids: list[str] = Field(default_factory=list)
+    thinking_signatures: list[str] = Field(default_factory=list)
+    usage_fields: list[str] = Field(default_factory=list)
+    prompt_cache_key: str | None = None
+    reasoning_style: str | None = None
+    id_rewritten_by: str | None = None
     system_fingerprint: str | None = None
     service_tier: str | None = None
     request_id: str | None = None
@@ -76,7 +97,12 @@ class UpstreamFingerprint(BaseModel):
     inferred_provider_id: str = "unclassified"
     inferred_provider_name: str = "未判定"
     inferred_provider_color: str = "#94a3b8"
+    attribution_source: str = "direct"  # direct / penetrated / cross_protocol / error_envelope
     attribution_evidences: list[str] = Field(default_factory=list)
+    penetration_evidences: list[PenetrationProbeEvidence] = Field(default_factory=list)
+    prompt_overhead_tokens: int | None = None
+    prompt_overhead_note: str | None = None
+    translation_clues: list[str] = Field(default_factory=list)
     extra_signals: dict[str, Any] = Field(default_factory=dict)
     verdict_summary: str = ""
 
@@ -244,6 +270,7 @@ class QuickProbeRequest(BaseModel):
     custom_headers: dict[str, str] = Field(default_factory=dict)
     timeout_sec: float = Field(default=25.0, ge=2.0, le=120.0)
     stream: bool = True
+    deep_penetrate: bool = True
     capabilities: list[CapabilityName] = Field(default_factory=list)
     save_history: bool = True
     route_label: str = "direct"
@@ -261,6 +288,7 @@ class ProxyCompareRequest(BaseModel):
     custom_headers: dict[str, str] = Field(default_factory=dict)
     timeout_sec: float = Field(default=25.0, ge=2.0, le=120.0)
     stream: bool = True
+    deep_penetrate: bool = True
     capabilities: list[CapabilityName] = Field(default_factory=list)
 
 
@@ -325,6 +353,7 @@ class BatchMatrixRequest(BaseModel):
     concurrency: int = Field(default=4, ge=1, le=12)
     timeout_sec: float = Field(default=25.0, ge=2.0, le=120.0)
     stream: bool = True
+    deep_penetrate: bool = True
     capabilities: list[CapabilityName] = Field(default_factory=list)
     save_history: bool = True
 
@@ -338,6 +367,137 @@ class BatchMatrixResponse(BaseModel):
     degraded_or_drift: int
     failed: int
     results: list[ProbeResult] = Field(default_factory=list)
+
+
+# ======================== 隐藏 Prompt 注入深度解析模型 ========================
+
+
+class PromptAuditRequest(BaseModel):
+    """发起隐藏 Prompt 注入定量拆解与原文解析审计的请求。"""
+
+    channel_id: str | None = None
+    protocol: ProtocolType | None = None
+    base_url: str | None = None
+    api_key: str | None = None
+    model: str = Field(..., min_length=1)
+    proxy_url: str | None = None
+    custom_headers: dict[str, str] = Field(default_factory=dict)
+    timeout_sec: float = Field(default=45.0, ge=5.0, le=180.0)
+
+
+class PromptAuditProbeItem(BaseModel):
+    """单次定量对照或原文解析探针的执行记录。"""
+
+    key: str
+    label: str
+    kind: str  # quantitative / extraction
+    http_status: int | None = None
+    latency_ms: float = 0.0
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    reasoning_tokens: int | None = None
+    output_text: str = ""
+    reasoning_text: str = ""
+    extracted_prompt: str | None = None
+    note: str = ""
+    error: str | None = None
+
+
+class DiffComparisonRow(BaseModel):
+    """预期 vs 实测的多维 Diff 对照表行。"""
+
+    dimension: str
+    expected: str
+    observed: str
+    status: str  # match / info / warn / danger
+    detail: str = ""
+
+
+class CrossProtocolDiffItem(BaseModel):
+    """同源多协议（Chat / Responses / Anthropic）横向指纹与计费 Diff 行。"""
+
+    protocol: ProtocolType
+    label: str
+    ok: bool
+    http_status: int | None = None
+    latency_ms: float = 0.0
+    prompt_tokens: int | None = None
+    response_id: str | None = None
+    response_id_shape: str | None = None
+    item_ids: list[str] = Field(default_factory=list)
+    thinking_signatures: list[str] = Field(default_factory=list)
+    usage_fields: list[str] = Field(default_factory=list)
+    inferred_provider_name: str = "未判定"
+    inferred_provider_color: str = "#94a3b8"
+    error: str | None = None
+
+
+class DeterminismDiff(BaseModel):
+    """temperature=0 + seed=42 两次复现一致性 Diff 结果。"""
+
+    identical: bool | None = None
+    similarity_ratio: float | None = None
+    run1_output: str = ""
+    run2_output: str = ""
+    run1_id: str | None = None
+    run2_id: str | None = None
+    run1_fingerprint: str | None = None
+    run2_fingerprint: str | None = None
+    note: str = ""
+
+
+class ForensicsScoreItem(BaseModel):
+    """底裤透明度 5 维子项得分（0~100）。"""
+
+    key: str
+    label: str
+    score: int
+    status: str  # good / warn / bad
+    note: str
+
+
+class PromptAuditReport(BaseModel):
+    """15 路隐藏 Prompt 注入、底裤透视与可视化 Diff 完整取证报告。"""
+
+    id: str
+    created_at: str
+    protocol: ProtocolType
+    base_url: str
+    model: str
+    verdict: str  # confirmed_injected / fixed_overhead_only / billing_inflation / clean / inconclusive
+    verdict_label: str
+    normalcy_level: str = "attention"  # normal / attention / warning
+    normalcy_label: str = "需关注"
+    transparency_score: int = 0  # 0~100 综合透明度与诚实度评分
+    score_breakdown: list[ForensicsScoreItem] = Field(default_factory=list)
+    upstream_nature: str = ""
+    upstream_nature_detail: str = ""
+    summary: str
+    short_prompt_tokens: int | None = None
+    long_prompt_tokens: int | None = None
+    with_system_prompt_tokens: int | None = None
+    expected_delta_tokens: int = 40
+    actual_delta_tokens: int | None = None
+    estimated_billing_multiplier: float | None = None
+    estimated_fixed_overhead_tokens: int | None = None
+    system_override_behavior: str = "unknown"  # replaced / appended / unchanged / unknown
+    user_system_respected: bool | None = None
+    hidden_tools_detected: bool | None = None
+    logprobs_supported: bool | None = None
+    logprobs_preview: list[dict[str, Any]] = Field(default_factory=list)
+    multi_turn_faithful: bool | None = None
+    guardrail_overblocking: bool | None = None
+    determinism_diff: DeterminismDiff | None = None
+    cross_protocol_diffs: list[CrossProtocolDiffItem] = Field(default_factory=list)
+    diff_rows: list[DiffComparisonRow] = Field(default_factory=list)
+    tokenizer_sample_tokens: int | None = None
+    reasoning_self_identities: list[str] = Field(default_factory=list)
+    reasoning_mentioned_dates: list[str] = Field(default_factory=list)
+    identity_mismatch_note: str | None = None
+    extracted_system_prompts: list[str] = Field(default_factory=list)
+    reasoning_leaks: list[str] = Field(default_factory=list)
+    findings: list[str] = Field(default_factory=list)
+    probes: list[PromptAuditProbeItem] = Field(default_factory=list)
 
 
 # ======================== 历史与大盘模型 ========================
@@ -412,9 +572,12 @@ class UpstreamRule(BaseModel):
     protocols: list[ProtocolType] = Field(default_factory=list)
     response_id_patterns: list[str] = Field(default_factory=list)
     request_id_patterns: list[str] = Field(default_factory=list)
+    item_id_patterns: list[str] = Field(default_factory=list)
+    signature_patterns: list[str] = Field(default_factory=list)
     header_patterns: dict[str, str] = Field(default_factory=dict)
     host_patterns: list[str] = Field(default_factory=list)
     body_field_names: list[str] = Field(default_factory=list)
+    usage_field_names: list[str] = Field(default_factory=list)
     fingerprint_patterns: list[str] = Field(default_factory=list)
     service_tier_values: list[str] = Field(default_factory=list)
     description: str = ""
@@ -430,9 +593,12 @@ class UpstreamRuleUpsert(BaseModel):
     protocols: list[ProtocolType] = Field(default_factory=list)
     response_id_patterns: list[str] = Field(default_factory=list)
     request_id_patterns: list[str] = Field(default_factory=list)
+    item_id_patterns: list[str] = Field(default_factory=list)
+    signature_patterns: list[str] = Field(default_factory=list)
     header_patterns: dict[str, str] = Field(default_factory=dict)
     host_patterns: list[str] = Field(default_factory=list)
     body_field_names: list[str] = Field(default_factory=list)
+    usage_field_names: list[str] = Field(default_factory=list)
     fingerprint_patterns: list[str] = Field(default_factory=list)
     service_tier_values: list[str] = Field(default_factory=list)
     description: str = ""
@@ -515,7 +681,7 @@ class ProtocolMonitorCard(BaseModel):
 
 
 class SwitchChangelogItem(BaseModel):
-    """上游归属切换记录（Changelog）。"""
+    """上游归属切换记录（Changelog），支持 Diff 详情与人工备注。"""
 
     id: str
     created_at: str
@@ -527,8 +693,28 @@ class SwitchChangelogItem(BaseModel):
     to_provider_id: str
     to_provider_name: str
     to_provider_color: str
+    from_id_shape: str | None = None
+    to_id_shape: str | None = None
     reason: str
+    user_note: str = ""
     probe_id: str
+
+
+class SwitchChangelogPatch(BaseModel):
+    """更新单条上游切换记录的人工备注。"""
+
+    user_note: str = Field(default="", max_length=500)
+
+
+class FailureWindowItem(BaseModel):
+    """监控时间窗内按协议汇总的连续探测失败区间。"""
+
+    protocol: ProtocolType
+    protocol_label: str
+    start_at: str
+    end_at: str
+    duration_minutes: int
+    fail_count: int
 
 
 class TimelineSlot(BaseModel):
@@ -564,15 +750,17 @@ class LegendEntry(BaseModel):
 
 
 class MonitorGroupDashboard(BaseModel):
-    """单个监控组的完整看板数据（完全对标并超越独立上游切换监控页）。"""
+    """单个监控组的完整看板数据（含时间窗、失败区间统计、切换 Diff 与 24h/7d 热力条）。"""
 
     group: MonitorGroupPublic
+    window_hours: int = 24
     total_probes_24h: int = 0
     failed_probes_24h: int = 0
     switch_count_24h: int = 0
     latest_probe_at: str | None = None
     protocol_cards: list[ProtocolMonitorCard] = Field(default_factory=list)
     changelog: list[SwitchChangelogItem] = Field(default_factory=list)
+    failure_windows: list[FailureWindowItem] = Field(default_factory=list)
     timeline_rows: list[ProtocolTimelineRow] = Field(default_factory=list)
     legend: list[LegendEntry] = Field(default_factory=list)
     slot_minutes: int = 10
@@ -632,6 +820,7 @@ class BenchmarkRunRequest(BaseModel):
     categories: list[str] = Field(
         default_factory=lambda: [
             "math_logic",
+            "simple_bench",
             "instruction",
             "coding",
             "hallucination",
@@ -640,8 +829,70 @@ class BenchmarkRunRequest(BaseModel):
         ]
     )
     needle_context_chars: int = Field(default=8000, ge=2000, le=64000)
-    timeout_sec: float = Field(default=45.0, ge=5.0, le=180.0)
+    max_tokens: int = Field(default=2048, ge=128, le=8192)
+    timeout_sec: float = Field(default=60.0, ge=5.0, le=240.0)
+    include_custom_cases: bool = True
     save_history: bool = True
+
+
+class CustomBenchmarkCase(BaseModel):
+    """用户自定义或从远程题库同步的客观判分检测题。"""
+
+    id: str
+    pack_id: str = "custom"
+    pack_name: str = "自定义题库"
+    category: str = "domain_custom"
+    category_label: str = "特定领域题库"
+    title: str = Field(..., min_length=1, max_length=120)
+    prompt: str = Field(..., min_length=1)
+    expected_summary: str = ""
+    check_mode: str = "contains_all"  # contains_all / contains_any / regex / json_keys / exact
+    expected_tokens: list[str] = Field(default_factory=list)
+    forbidden_tokens: list[str] = Field(default_factory=list)
+    regex_pattern: str | None = None
+    max_tokens: int = Field(default=2048, ge=64, le=8192)
+    enabled: bool = True
+    source_tag: str = "user"
+    updated_at: str = ""
+
+
+class CustomBenchmarkCaseCreate(BaseModel):
+    """创建或更新单道自定义/领域题库题目。"""
+
+    pack_id: str = "custom"
+    pack_name: str = "自定义题库"
+    category: str = "domain_custom"
+    category_label: str = "特定领域题库"
+    title: str = Field(..., min_length=1, max_length=120)
+    prompt: str = Field(..., min_length=1)
+    expected_summary: str = ""
+    check_mode: str = "contains_all"
+    expected_tokens: list[str] = Field(default_factory=list)
+    forbidden_tokens: list[str] = Field(default_factory=list)
+    regex_pattern: str | None = None
+    max_tokens: int = Field(default=2048, ge=64, le=8192)
+    enabled: bool = True
+    source_tag: str = "user"
+
+
+class BenchmarkPackImportRequest(BaseModel):
+    """批量导入题库 JSON 或从远程 URL 实时同步题库请求。"""
+
+    url: str | None = None
+    pack_id: str | None = None
+    pack_name: str | None = None
+    cases: list[CustomBenchmarkCaseCreate] = Field(default_factory=list)
+
+
+class BenchmarkBankInfo(BaseModel):
+    """题库总览信息（内置题库版本 + 自定义/远程同步题库统计）。"""
+
+    builtin_version: str
+    builtin_updated_at: str
+    categories: list[dict[str, str]]
+    custom_cases_count: int
+    enabled_custom_cases_count: int
+    custom_cases: list[CustomBenchmarkCase] = Field(default_factory=list)
 
 
 class BenchmarkRunResult(BaseModel):
@@ -671,6 +922,7 @@ class BenchmarkHistorySummary(BaseModel):
 
     id: str
     created_at: str
+    channel_id: str | None = None
     channel_name: str | None = None
     base_url: str
     model: str
@@ -682,3 +934,76 @@ class BenchmarkHistorySummary(BaseModel):
     avg_latency_ms: float
     providers_seen: list[str] = Field(default_factory=list)
     downgrade_signals: list[str] = Field(default_factory=list)
+    category_scores: dict[str, float] = Field(default_factory=dict)
+
+
+class LeaderboardEntry(BaseModel):
+    """智力评测排行榜单项（按渠道+模型聚合排名与各维度得分）。"""
+
+    rank: int
+    channel_name: str
+    base_url: str
+    model: str
+    protocol: ProtocolType
+    best_score: float
+    avg_score: float
+    latest_score: float
+    latest_grade: str
+    avg_latency_ms: float
+    pass_rate: float
+    runs_count: int
+    latest_run_id: str
+    latest_at: str
+    providers_seen: list[str] = Field(default_factory=list)
+    downgrade_count: int = 0
+    category_scores: dict[str, float] = Field(default_factory=dict)
+
+
+class BenchmarkPkTarget(BaseModel):
+    """多模型/多渠道同题并发 PK 的单个参赛目标。"""
+
+    channel_id: str | None = None
+    channel_name: str | None = None
+    protocol: ProtocolType | None = None
+    base_url: str | None = None
+    api_key: str | None = None
+    model: str = Field(..., min_length=1)
+    proxy_url: str | None = None
+
+
+class BenchmarkPkRequest(BaseModel):
+    """一键多渠道/多模型同题并发 PK 请求。"""
+
+    targets: list[BenchmarkPkTarget] = Field(..., min_length=2, max_length=6)
+    categories: list[str] = Field(
+        default_factory=lambda: [
+            "math_logic",
+            "simple_bench",
+            "instruction",
+            "coding",
+            "needle",
+            "frontier_reasoning",
+        ]
+    )
+    needle_context_chars: int = Field(default=8000, ge=2000, le=64000)
+    max_tokens: int = Field(default=2048, ge=128, le=8192)
+    timeout_sec: float = Field(default=60.0, ge=5.0, le=240.0)
+    save_history: bool = True
+
+
+class PromptAuditHistorySummary(BaseModel):
+    """15 路底裤透视历史摘要。"""
+
+    id: str
+    created_at: str
+    protocol: ProtocolType
+    base_url: str
+    model: str
+    verdict: str
+    verdict_label: str
+    normalcy_level: str
+    transparency_score: int
+    upstream_nature: str
+    estimated_fixed_overhead_tokens: int | None = None
+    estimated_billing_multiplier: float | None = None
+    identity_mismatch: bool = False

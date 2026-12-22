@@ -33,14 +33,18 @@ function parseHeaderLines(text: string): Record<string, string> {
 /** 可配置的上游算力归属规则管理器，支持自定义新增/编辑任意云厂商与中转特征规则。 */
 export function UpstreamRulesPanel({ rules, onChanged }: UpstreamRulesPanelProps) {
   const [editingId, setEditingId] = useState<string | null>(null)
+  const [editingOrigin, setEditingOrigin] = useState<UpstreamRule | null>(null)
   const [name, setName] = useState('')
   const [color, setColor] = useState('#2563eb')
   const [priority, setPriority] = useState(80)
   const [enabled, setEnabled] = useState(true)
   const [respIdPats, setRespIdPats] = useState('')
+  const [sigPats, setSigPats] = useState('')
+  const [itemIdPats, setItemIdPats] = useState('')
   const [headerPats, setHeaderPats] = useState('')
   const [hostPats, setHostPats] = useState('')
   const [bodyFields, setBodyFields] = useState('')
+  const [usageFields, setUsageFields] = useState('')
   const [fpPats, setFpPats] = useState('')
   const [description, setDescription] = useState('')
 
@@ -50,25 +54,32 @@ export function UpstreamRulesPanel({ rules, onChanged }: UpstreamRulesPanelProps
 
   function resetForm() {
     setEditingId(null)
+    setEditingOrigin(null)
     setName('')
     setColor('#2563eb')
     setPriority(80)
     setEnabled(true)
     setRespIdPats('')
+    setSigPats('')
+    setItemIdPats('')
     setHeaderPats('')
     setHostPats('')
     setBodyFields('')
+    setUsageFields('')
     setFpPats('')
     setDescription('')
   }
 
   function startEdit(r: UpstreamRule) {
     setEditingId(r.id)
+    setEditingOrigin(r)
     setName(r.name)
     setColor(r.color)
     setPriority(r.priority)
     setEnabled(r.enabled)
     setRespIdPats(r.response_id_patterns.join('\n'))
+    setSigPats((r.signature_patterns ?? []).join('\n'))
+    setItemIdPats((r.item_id_patterns ?? []).join('\n'))
     setHeaderPats(
       Object.entries(r.header_patterns)
         .map(([k, v]) => `${k}: ${v}`)
@@ -76,6 +87,7 @@ export function UpstreamRulesPanel({ rules, onChanged }: UpstreamRulesPanelProps
     )
     setHostPats(r.host_patterns.join('\n'))
     setBodyFields(r.body_field_names.join(', '))
+    setUsageFields((r.usage_field_names ?? []).join(', '))
     setFpPats(r.fingerprint_patterns.join('\n'))
     setDescription(r.description)
     setMsg(null)
@@ -95,14 +107,17 @@ export function UpstreamRulesPanel({ rules, onChanged }: UpstreamRulesPanelProps
         color,
         priority,
         enabled,
-        protocols: [],
+        protocols: editingOrigin?.protocols ?? [],
         response_id_patterns: splitLines(respIdPats),
-        request_id_patterns: [],
+        request_id_patterns: editingOrigin?.request_id_patterns ?? [],
+        item_id_patterns: splitLines(itemIdPats),
+        signature_patterns: splitLines(sigPats),
         header_patterns: parseHeaderLines(headerPats),
         host_patterns: splitLines(hostPats),
         body_field_names: splitLines(bodyFields),
+        usage_field_names: splitLines(usageFields),
         fingerprint_patterns: splitLines(fpPats),
-        service_tier_values: [],
+        service_tier_values: editingOrigin?.service_tier_values ?? [],
         description: description.trim(),
       }
       if (editingId) {
@@ -202,6 +217,46 @@ export function UpstreamRulesPanel({ rules, onChanged }: UpstreamRulesPanelProps
             value={respIdPats}
             onChange={(e) => setRespIdPats(e.target.value)}
             placeholder="^resp_0[23]&#10;^[0-9a-f]{8}-..."
+            className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-xs"
+          />
+        </div>
+
+        <div className="grid grid-cols-2 gap-2.5">
+          <div>
+            <label className="mb-1 block text-xs font-medium text-slate-700">
+              穿透推理签名正则（signature / encrypted_content）
+            </label>
+            <input
+              type="text"
+              value={sigPats}
+              onChange={(e) => setSigPats(e.target.value)}
+              placeholder="^[0-9a-f-]{36}-\d+$"
+              className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-xs"
+            />
+          </div>
+          <div>
+            <label className="mb-1 block text-xs font-medium text-slate-700">
+              Responses 子项 item_id 正则
+            </label>
+            <input
+              type="text"
+              value={itemIdPats}
+              onChange={(e) => setItemIdPats(e.target.value)}
+              placeholder="^rs_0[23]"
+              className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-xs"
+            />
+          </div>
+        </div>
+
+        <div>
+          <label className="mb-1 block text-xs font-medium text-slate-700">
+            usage 专有字段名（逗号分隔，如 prompt_cache_hit_tokens）
+          </label>
+          <input
+            type="text"
+            value={usageFields}
+            onChange={(e) => setUsageFields(e.target.value)}
+            placeholder="prompt_cache_hit_tokens, thoughtsTokenCount"
             className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-xs"
           />
         </div>
@@ -317,9 +372,24 @@ export function UpstreamRulesPanel({ rules, onChanged }: UpstreamRulesPanelProps
                   </div>
                   {r.description && <p className="mt-1.5 text-xs text-slate-600">{r.description}</p>}
                   <div className="mt-1.5 flex flex-wrap gap-1.5 font-mono text-[10px] text-slate-500">
-                    {r.response_id_patterns.slice(0, 3).map((p) => (
+                    {r.response_id_patterns.slice(0, 2).map((p) => (
                       <span key={p} className="rounded bg-slate-100 px-1.5 py-0.5">
                         id:/{p}/
+                      </span>
+                    ))}
+                    {(r.signature_patterns ?? []).slice(0, 2).map((p) => (
+                      <span key={p} className="rounded bg-cyan-50 px-1.5 py-0.5 text-cyan-800">
+                        sig:/{p}/
+                      </span>
+                    ))}
+                    {(r.item_id_patterns ?? []).slice(0, 2).map((p) => (
+                      <span key={p} className="rounded bg-violet-50 px-1.5 py-0.5 text-violet-700">
+                        item:/{p}/
+                      </span>
+                    ))}
+                    {(r.usage_field_names ?? []).map((u) => (
+                      <span key={u} className="rounded bg-emerald-50 px-1.5 py-0.5 text-emerald-700">
+                        usage:{u}
                       </span>
                     ))}
                     {Object.keys(r.header_patterns).map((h) => (

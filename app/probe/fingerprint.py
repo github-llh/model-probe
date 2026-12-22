@@ -17,6 +17,7 @@ from app.enums import (
 from app.probe.attribution import (
     classify_response_id_shape,
     default_builtin_rules,
+    detect_id_rewrite_gateway,
     evaluate_upstream_attribution,
 )
 from app.schemas import LatencyMetrics, NetworkTrace, UpstreamFingerprint, UpstreamRule
@@ -161,6 +162,11 @@ def analyze_upstream_fingerprint(
     protocol: ProtocolType = ProtocolType.OPENAI_CHAT,
     extra_fields: Mapping[str, Any] | None = None,
     upstream_rules: list[UpstreamRule] | None = None,
+    item_ids: list[str] | None = None,
+    thinking_signatures: list[str] | None = None,
+    usage_fields: list[str] | None = None,
+    prompt_cache_key: str | None = None,
+    reasoning_style: str | None = None,
 ) -> UpstreamFingerprint:
     """结合域名/CNAME/证书/响应头/错误格式，综合研判上游真实去向与网关类型。"""
     lower_headers = {k.lower(): v for k, v in response_headers.items()}
@@ -293,9 +299,13 @@ def analyze_upstream_fingerprint(
     model_match, drift_reason = evaluate_model_consistency(requested_model, response_model)
     error_style = detect_error_style(error_body) if error_body else None
 
-    # 5. 使用可配置规则引擎推断背后算力上游归属（穿透 Cloudflare/自建反代，看清 ID 形态与响应特征）
+    # 5. 使用可配置规则引擎穿透中转重写层，推断背后算力上游归属
     active_rules = upstream_rules if upstream_rules is not None else default_builtin_rules()
     resp_id_shape = classify_response_id_shape(response_id)
+    id_rewritten_by = detect_id_rewrite_gateway(response_id, prompt_cache_key)
+    dedup_items = list(dict.fromkeys(item_ids or []))
+    dedup_sigs = list(dict.fromkeys(thinking_signatures or []))
+    dedup_usage = list(dict.fromkeys(usage_fields or []))
     (
         inferred_provider_id,
         inferred_provider_name,
@@ -312,6 +322,11 @@ def analyze_upstream_fingerprint(
         system_fingerprint=system_fingerprint,
         service_tier=service_tier,
         extra_fields=extra_fields,
+        item_ids=dedup_items,
+        thinking_signatures=dedup_sigs,
+        usage_fields=dedup_usage,
+        prompt_cache_key=prompt_cache_key,
+        reasoning_style=reasoning_style,
     )
     final_confidence = max(confidence, attr_confidence if inferred_provider_id != "unclassified" else confidence)
 
@@ -343,6 +358,12 @@ def analyze_upstream_fingerprint(
         model_drift_reason=drift_reason,
         response_id=response_id,
         response_id_shape=resp_id_shape,
+        item_ids=dedup_items[:10],
+        thinking_signatures=dedup_sigs[:6],
+        usage_fields=dedup_usage[:20],
+        prompt_cache_key=prompt_cache_key,
+        reasoning_style=reasoning_style,
+        id_rewritten_by=id_rewritten_by,
         system_fingerprint=system_fingerprint,
         service_tier=service_tier,
         request_id=request_id,

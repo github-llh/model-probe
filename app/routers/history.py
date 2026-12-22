@@ -127,6 +127,12 @@ async def list_alerts(
     return db.list_alerts(only_unacked=only_unacked, limit=limit)
 
 
+@router.post("/alerts/ack-all")
+async def ack_all_alerts(request: Request) -> dict[str, int]:
+    count = _get_db(request).acknowledge_all_alerts()
+    return {"acknowledged": count}
+
+
 @router.post("/alerts/{alert_id}/ack")
 async def ack_alert(alert_id: str, request: Request) -> dict[str, bool]:
     db = _get_db(request)
